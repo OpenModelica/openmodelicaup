@@ -1,0 +1,146 @@
+# openmodelicaup
+
+Keeps OpenModelica installs in sync with the nightly builds on
+<https://build.openmodelica.org/omc/builds/>, on Windows, Linux and macOS.
+
+```sh
+openmodelicaup channels           # the channels with a build for this computer
+openmodelicaup update latest      # --cli for the build without GUI clients
+openmodelicaup update             # the channel of the current version
+openmodelicaup list
+openmodelicaup default latest-v1.28.0-dev-2214-g86199a88e7
+openmodelicaup remove latest-v1.28.0-dev-2190-g0a1b2c3d4e
+```
+
+Each build is a directory `versions/<channel>-<version>` below the root (a
+new build of an installed version adds `-<time>`), and `current` links to one
+of them: a junction on Windows, a symbolic link elsewhere. Point
+`OPENMODELICAHOME`, `PATH` and shortcuts at `current`. The root is `%LOCALAPPDATA%\Programs\OpenModelica` on Windows,
+`~/Library/Application Support/OpenModelica` on macOS and
+`~/.local/share/OpenModelica` elsewhere.
+
+## Settings
+
+Where programs may run only from some directories, set another root:
+
+```sh
+openmodelicaup settings root 'D:\Tools\OpenModelica'
+openmodelicaup settings                     # the settings and where each comes from
+openmodelicaup settings root --unset
+```
+
+The settings file is `openmodelicaup/settings.json` in `%APPDATA%` (Windows),
+`~/Library/Application Support` (macOS) or `$XDG_CONFIG_HOME` (`~/.config`),
+or `$OPENMODELICAUP_SETTINGS`:
+
+```json
+{
+  "root": "D:\\Tools\\OpenModelica",
+  "index": "https://build.openmodelica.org/omc/builds/channels.json"
+}
+```
+
+`--root` and `$OPENMODELICAUP_HOME` take priority over `root`, `--index` and
+`$OPENMODELICAUP_INDEX` over `index`. The versions below the old root stay
+when the root changes.
+
+## How a build gets installed
+
+A new build writes only the files that changed:
+
+- A file that an installed version has unchanged becomes a hard link to it.
+  The versions share no other state, so any directory below `versions` can be
+  deleted.
+- The other files come from the build's zip, through HTTP range requests.
+  They are written by parallel threads, because closing a new file on Windows
+  waits for the virus scanner.
+- Each file is checked against the SHA-256 in the manifest.
+- `update` keeps the 3 newest versions of the channel (`--keep`) and the
+  current one, and never deletes a version while a program started from it
+  runs.
+
+## Publishing builds
+
+`openmodelicaup manifest ZIP --build-version VERSION -o FILE` writes the
+manifest of a zip. The zip must use only the stored and deflate methods;
+`zip -r -9 -y` keeps symbolic links, which must stay inside the tree.
+
+A client may read the manifest of one build and the zip of the next, so the
+zip of each version has a name of its own. Publish each build in this order:
+
+1. Upload the zip under a name of its own, for example
+   `OpenModelica-v1.28.0-dev-2214-g86199a88e7-x86_64-windows.zip`, and write
+   the manifest with that name as its `zip` (the default).
+2. Hard-link the zip to its usual name, for those who download it by hand,
+   and replace the manifest, each through a rename of a temporary file.
+3. Delete the zips of older builds once no manifest names them and a client
+   has had the time to finish. The OpenModelica CI keeps the zips of the two
+   newest versions.
+
+A build of the same version again replaces its zip. A client that is in the
+middle of reading it fails the size or SHA-256 check and keeps its installed
+version; its next update gets the new build.
+
+### The channel index
+
+The client knows one URL, the channel index
+(<https://build.openmodelica.org/omc/builds/channels.json>, `--index` or
+`OPENMODELICAUP_INDEX`):
+
+```json
+{
+  "format": 1,
+  "channels": {
+    "latest": {
+      "x86_64-windows": "windows/latest/OpenModelica-latest-x86_64-windows.zip.manifest.json",
+      "x86_64-windows-cli": "windows/latest/OpenModelica-CLI-latest-x86_64-windows.zip.manifest.json",
+      "x86_64-linux-cli": "linux/latest/OpenModelica-CLI-latest-x86_64-linux.zip.manifest.json",
+      "macos-universal": "mac/binaries/latest/OpenModelica-latest-macos-universal.zip.manifest.json"
+    }
+  }
+}
+```
+
+The keys are `<arch>-<os>` as Rust names them (`macos-universal` for a
+build of both architectures), with `-cli` for the build without GUI clients.
+The URLs are relative to the index.
+
+### The manifest
+
+```json
+{
+  "format": 1,
+  "created": "20261205T035353Z",
+  "version": "v1.28.0-dev-2214-g86199a88e7",
+  "zip": "OpenModelica-v1.28.0-dev-2214-g86199a88e7-x86_64-windows.zip",
+  "zip_size": 349467799,
+  "files": [
+    {"path": "bin/omc.exe", "size": 467088, "sha256": "…", "method": "deflate",
+     "offset": 135, "length": 112469, "exec": true}
+  ],
+  "links": [{"path": "lib/libblas.so", "target": "libblas.so.3"}]
+}
+```
+
+`offset` and `length` are the compressed data of the file in the zip; `zip`
+is relative to the manifest. A client refuses a format it does not know, so a
+change that old clients cannot read gets a new `format`. The manifests of
+the zips on the server can then be written again with the new
+`openmodelicaup manifest`.
+
+## Building
+
+```sh
+cargo build --release
+```
+
+From Linux, for macOS (as the OpenModelica CI does, with zig 0.16 and
+cargo-zigbuild 0.23.3):
+
+```sh
+SDKROOT=/path/to/MacOSX.sdk cargo zigbuild --release --target universal2-apple-darwin
+```
+
+## License
+
+BSD 3-Clause, see [LICENSE](LICENSE).
