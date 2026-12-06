@@ -170,14 +170,14 @@ fn path_hint(root: &Path) {
     if on_path {
         return;
     }
-    println!(
+    eprintln!(
         "Add {} to PATH to run omc, omc-<channel> and the other programs:",
         bin.display()
     );
     let home = std::env::var("HOME").unwrap_or_default();
     let shell = std::env::var("SHELL").unwrap_or_default();
     for command in path_commands(&bin, &home, &shell) {
-        println!("  {command}");
+        eprintln!("  {command}");
     }
 }
 
@@ -267,7 +267,7 @@ fn run() -> Result<()> {
             s.save(&path)?;
             o.show(Some(&path), &s)?;
             if o.root(&s)?.value != old && old.join("versions").is_dir() {
-                println!("The versions in {} stay there.", old.display());
+                eprintln!("The versions in {} stay there.", old.display());
             }
         }
         (["update", ..], false) if words.len() <= 2 => {
@@ -275,10 +275,10 @@ fn run() -> Result<()> {
             let store = Store::open(&root)?;
             let u = store.update(&o.index(&s)?.value, words.get(1).copied(), cli, keep)?;
             if u.linked + u.fetched == 0 {
-                println!("{} is up to date", u.name);
+                eprintln!("{} is up to date", u.name);
             }
             let current = store.current().unwrap_or_default();
-            println!("{current} is current: {}", root.join("current").display());
+            eprintln!("{current} is current: {}", root.join("current").display());
             path_hint(&root);
         }
         (["list"], false) => installed(&o.root(&s)?.value)?.list()?,
@@ -287,7 +287,7 @@ fn run() -> Result<()> {
             let store = installed(&root)?;
             store.set_default(if unset { None } else { words.get(1).copied() })?;
             let current = store.current().unwrap_or_default();
-            println!("{current} is current: {}", root.join("current").display());
+            eprintln!("{current} is current: {}", root.join("current").display());
             path_hint(&root);
         }
         (["remove", name], false) => installed(&o.root(&s)?.value)?.remove(name)?,

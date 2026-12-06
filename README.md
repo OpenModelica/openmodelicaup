@@ -26,8 +26,9 @@ Windows and a symbolic link elsewhere.
 `omc-1.27` runs the newest version of channel 1.27 that has `omc`, and `omc`
 the current version. Add `bin` to `PATH`: until it is there, `update` and
 `default` print the commands for it. A launcher starts the program by
-its real path; on Windows it also sets `OPENMODELICAHOME`, which the installer
-sets for all programs.
+its real path. On Windows, it also sets `OPENMODELICAHOME`, which the installer
+sets for all programs, and starts a GUI program such as OMEdit without waiting
+for it, so that no console window stays open.
 
 The root is `%LOCALAPPDATA%\Programs\OpenModelica` on Windows,
 `~/Library/Application Support/OpenModelica` on macOS and
