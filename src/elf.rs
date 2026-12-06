@@ -198,17 +198,21 @@ pub fn system() -> Versions {
     versions
 }
 
-/// What `needed` asks for beyond `system`, e.g. "GLIBC 2.34 (this computer
-/// has 2.28)".
-pub fn missing(needed: &Versions, system: &Versions) -> Vec<String> {
-    needed
-        .iter()
-        .filter_map(|(prefix, v)| match system.get(prefix) {
-            Some(have) if parse(have) >= parse(v) => None,
-            Some(have) => Some(format!("{prefix} {v} (this computer has {have})")),
-            None => Some(format!("{prefix} {v} (this computer has none)")),
-        })
+/// The prefixes and versions of `needed` that `system` does not have.
+pub fn unmet<'a>(needed: &'a Versions, system: &Versions) -> Vec<(&'a str, &'a str)> {
+    (needed.iter())
+        .filter(|(prefix, v)| system.get(*prefix).is_none_or(|have| parse(have) < parse(v)))
+        .map(|(prefix, v)| (prefix.as_str(), v.as_str()))
         .collect()
+}
+
+/// `unmet` in a message, e.g. "GLIBC 2.34 (this computer has 2.28)".
+pub fn describe(unmet: &[(&str, &str)], system: &Versions) -> String {
+    let have = |prefix: &str| system.get(prefix).map_or("none", String::as_str);
+    let parts: Vec<String> = (unmet.iter())
+        .map(|(prefix, v)| format!("{prefix} {v} (this computer has {})", have(prefix)))
+        .collect();
+    parts.join(", ")
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -224,8 +228,8 @@ mod tests {
             system.contains_key("GLIBC") && system.contains_key("GLIBCXX"),
             "{system:?}"
         );
-        assert!(super::missing(&needed, &system).is_empty());
+        assert!(super::unmet(&needed, &system).is_empty());
         let too_new = super::Versions::from([("GLIBC".to_owned(), "99.0".to_owned())]);
-        assert_eq!(super::missing(&too_new, &system).len(), 1);
+        assert_eq!(super::unmet(&too_new, &system), [("GLIBC", "99.0")]);
     }
 }

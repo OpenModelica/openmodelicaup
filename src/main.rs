@@ -48,7 +48,9 @@ commands:
   remove NAME
       Delete version NAME.
   channels
-      List the channels that have a build for this computer.
+      List the channels that have a build for this computer. A build that
+      needs newer glibc or libstdc++ versions than this computer has says
+      so, in red on a terminal.
   self install
       Copy this program to DIR/bin, next to the launchers. install.sh and
       install.ps1 of the releases use it.
@@ -85,19 +87,51 @@ pub fn platforms() -> Vec<String> {
 }
 
 fn channels(index_url: &str) -> Result<()> {
+    use std::io::IsTerminal;
     let index = Index::parse(&fetch::get(&fetch::agent(), index_url)?)?;
-    let platforms = platforms();
-    for (channel, builds) in &index.channels {
-        let mine: Vec<String> = builds
-            .iter()
-            .filter(|(k, _)| platforms.iter().any(|p| k.strip_suffix("-cli").unwrap_or(k) == p))
-            .map(|(k, b)| format!("{k} {}", b.version))
-            .collect();
-        if !mine.is_empty() {
-            println!("{channel}: {}", mine.join(", "));
-        }
+    let system = elf::system();
+    let color = std::io::stdout().is_terminal() && env("NO_COLOR").is_none();
+    let (lines, unmet) = channel_lines(&index, &system, color);
+    for line in lines {
+        println!("{line}");
+    }
+    if unmet {
+        let have: Vec<String> = system.iter().map(|(prefix, v)| format!("{prefix} {v}")).collect();
+        eprintln!(
+            "The builds that need more do not run on this computer, which has {}; update --force installs them anyway.",
+            have.join(", ")
+        );
     }
     Ok(())
+}
+
+/// A line for each channel with the builds for this computer, and whether a
+/// build needs glibc or libstdc++ versions that `system` does not have. Such
+/// a build says what it needs, in red with `color`.
+fn channel_lines(index: &Index, system: &elf::Versions, color: bool) -> (Vec<String>, bool) {
+    let platforms = platforms();
+    let (mut lines, mut any) = (Vec::new(), false);
+    for (channel, builds) in &index.channels {
+        let mut mine = Vec::new();
+        for (key, build) in builds {
+            if !platforms.iter().any(|p| key.strip_suffix("-cli").unwrap_or(key) == p) {
+                continue;
+            }
+            let unmet = build.unmet(system);
+            if unmet.is_empty() {
+                mine.push(format!("{key} {}", build.version));
+                continue;
+            }
+            any = true;
+            let needs: Vec<String> = unmet.iter().map(|(prefix, v)| format!("{prefix} {v}")).collect();
+            let text = format!("{key} {} (needs {})", build.version, needs.join(", "));
+            mine.push(if color { format!("\x1b[31m{text}\x1b[0m") } else { text });
+        }
+        if !mine.is_empty() {
+            lines.push(format!("{channel}: {}", mine.join(", ")));
+        }
+    }
+    (lines, any)
 }
 
 fn manifest(zip: &Path, zip_url: Option<&str>, version: Option<&str>, out: Option<PathBuf>) -> Result<()> {
@@ -394,8 +428,34 @@ fn main() -> ExitCode {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{install_self, path_commands};
+    use super::{channel_lines, install_self, path_commands};
     use std::path::Path;
+
+    #[test]
+    fn marks_the_builds_that_do_not_run() {
+        let (arch, platform) = (std::env::consts::ARCH, super::platforms().remove(0));
+        let build = |glibc: &str| {
+            format!(r#"{{"manifest":"m","sha256":"s","version":"v1","requires":{{"{arch}":{{"GLIBC":"{glibc}"}}}}}}"#)
+        };
+        let index = format!(
+            r#"{{"format":2,"channels":{{"latest":{{"{platform}":{},"{platform}-cli":{}}},"other":{{"x":{}}}}}}}"#,
+            build("2.34"),
+            build("2.28"),
+            build("2.28")
+        );
+        let index = crate::Index::parse(index.as_bytes()).unwrap();
+        let system = crate::elf::Versions::from([("GLIBC".to_owned(), "2.28".to_owned())]);
+        let (lines, unmet) = channel_lines(&index, &system, false);
+        assert!(unmet);
+        assert_eq!(
+            lines,
+            [format!("latest: {platform} v1 (needs GLIBC 2.34), {platform}-cli v1")]
+        );
+        let (lines, _) = channel_lines(&index, &system, true);
+        assert!(lines[0].contains("\x1b[31m"), "{lines:?}");
+        let (lines, unmet) = channel_lines(&index, &crate::elf::Versions::new(), true);
+        assert!(!unmet && !lines[0].contains('\x1b'));
+    }
 
     #[test]
     fn installs_itself() {

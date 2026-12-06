@@ -182,8 +182,8 @@ that the ELF files of the zip need: those that a Linux build takes from the
 system. On Linux, `update` compares them with the versions that `libc.so.6`
 and `libstdc++.so.6` of the computer define. It takes the build without the
 GUI clients when only that one runs, and refuses a build that does not run;
-`update --force` installs it anyway. A manifest without `requires` is not
-checked.
+`update --force` installs it anyway, and `channels` marks it, in red on a
+terminal. A manifest without `requires` is not checked.
 
 `offset` and `length` are the compressed data of the file in the zip; `zip`
 is relative to the manifest. A client refuses a format it does not know, so a
