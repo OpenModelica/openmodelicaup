@@ -34,6 +34,7 @@ openmodelicaup list
 openmodelicaup default latest     # a channel, or one version from the list
 openmodelicaup default --unset    # back to the newest release
 openmodelicaup remove latest-v1.28.0-dev-2190-g0a1b2c3d4e
+openmodelicaup remove 1.16        # all versions of channel 1.16
 ```
 
 Each build is a directory `versions/<channel>-<version>` below the root (a
