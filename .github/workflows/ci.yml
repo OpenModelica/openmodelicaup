@@ -51,7 +51,7 @@ jobs:
           rustup target add x86_64-apple-darwin aarch64-apple-darwin
           cargo build --release --locked --target x86_64-apple-darwin --target aarch64-apple-darwin
           lipo -create -output ${{ matrix.file }} target/{x86_64,aarch64}-apple-darwin/release/openmodelicaup
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.file }}
           path: ${{ matrix.file }}
@@ -63,7 +63,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
