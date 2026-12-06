@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [master]
     tags: ['v*']
   pull_request:
 
@@ -22,6 +22,7 @@ jobs:
 
   # Static on Linux, so that it runs on any distribution.
   build:
+    name: build (${{ matrix.file }})
     needs: test
     strategy:
       matrix:
