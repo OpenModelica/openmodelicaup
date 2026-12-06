@@ -1,3 +1,4 @@
+mod elf;
 mod fetch;
 mod manifest;
 mod settings;
@@ -30,12 +31,14 @@ omc-latest, runs the newest version of CHANNEL that has the program, and
 NAME the current version.
 
 commands:
-  update [CHANNEL [--cli]] [--keep N]
+  update [CHANNEL [--cli]] [--keep N] [--force]
       Install the newest build of CHANNEL, e.g. latest or 1.27. --cli
       selects the build without the GUI clients, which is also used when
-      the channel has no other for this computer. Without CHANNEL, update
-      the channel of the current version (latest if none). Delete the older
-      versions of the channel but the N newest (default 3).
+      the channel has no other for this computer, or when on Linux only
+      that one finds the glibc and libstdc++ versions that it needs.
+      --force installs the build without that check. Without CHANNEL,
+      update the channel of the current version (latest if none). Delete
+      the older versions of the channel but the N newest (default 3).
   list
       List the installed versions; * marks the current one.
   default NAME | default --unset
@@ -301,7 +304,7 @@ fn run() -> Result<()> {
         root: None,
         index: None,
     };
-    let (mut cli, mut keep, mut unset, mut words) = (false, 3, false, Vec::new());
+    let (mut cli, mut keep, mut unset, mut force, mut words) = (false, 3, false, false, Vec::new());
     let (mut zip_url, mut build_version, mut out) = (None, None, None);
     while let Some(arg) = args.next() {
         let mut value = |what: &str| args.next().with_context(|| format!("{arg} needs {what}"));
@@ -310,6 +313,7 @@ fn run() -> Result<()> {
             "--index" => o.index = Some(value("a URL")?),
             "--cli" => cli = true,
             "--keep" => keep = value("a number")?.parse().context("--keep needs a number")?,
+            "--force" => force = true,
             "--unset" => unset = true,
             "--zip-url" => zip_url = Some(value("a URL")?),
             "--build-version" => build_version = Some(value("a version")?),
@@ -347,7 +351,7 @@ fn run() -> Result<()> {
         (["update", ..], false) if words.len() <= 2 => {
             let root = o.root(&s)?.value;
             let store = Store::open(&root)?;
-            let u = store.update(&o.index(&s)?.value, words.get(1).copied(), cli, keep)?;
+            let u = store.update(&o.index(&s)?.value, words.get(1).copied(), cli, keep, force)?;
             if u.linked + u.fetched == 0 {
                 eprintln!("{} is up to date", u.name);
             }

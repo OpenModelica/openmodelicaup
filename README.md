@@ -137,7 +137,8 @@ The client knows one URL, the channel index
       "x86_64-linux-cli": {
         "manifest": "linux/openmodelicaup/latest/OpenModelica-CLI-latest-x86_64-linux.zip.manifest.json",
         "sha256": "…",
-        "version": "v2.0.0-dev-97-g4bd561c1ff"
+        "version": "v2.0.0-dev-97-g4bd561c1ff",
+        "requires": {"x86_64": {"CXXABI": "1.3.11", "GLIBC": "2.28", "GLIBCXX": "3.4.22"}}
       }
     },
     "1.27": {
@@ -155,6 +156,8 @@ The keys are `<arch>-<os>` as Rust names them (`macos-universal` for a
 build of both architectures), with `-cli` for the build without GUI clients.
 The manifest URLs are relative to the index. `sha256` is that of the
 manifest: a client that has installed the build does not fetch the manifest.
+`requires` is that of the manifest (see below), so that a client can choose a
+build without fetching the manifests.
 
 ### The manifest
 
@@ -169,15 +172,25 @@ manifest: a client that has installed the build does not fetch the manifest.
     {"path": "bin/omc.exe", "size": 467088, "sha256": "…", "method": "deflate",
      "offset": 135, "length": 112469, "exec": true}
   ],
-  "links": [{"path": "lib/libblas.so", "target": "libblas.so.3"}]
+  "links": [{"path": "lib/libblas.so", "target": "libblas.so.3"}],
+  "requires": {"x86_64": {"CXXABI": "1.3.13", "GLIBC": "2.34", "GLIBCXX": "3.4.29"}}
 }
 ```
 
+`requires` has, by architecture, the highest versions of glibc and libstdc++
+that the ELF files of the zip need: those that a Linux build takes from the
+system. On Linux, `update` compares them with the versions that `libc.so.6`
+and `libstdc++.so.6` of the computer define. It takes the build without the
+GUI clients when only that one runs, and refuses a build that does not run;
+`update --force` installs it anyway. A manifest without `requires` is not
+checked.
+
 `offset` and `length` are the compressed data of the file in the zip; `zip`
 is relative to the manifest. A client refuses a format it does not know, so a
-change that old clients cannot read gets a new `format`. The manifests of
-the zips on the server can then be written again with the new
-`openmodelicaup manifest`.
+change that old clients cannot read gets a new `format`; old clients ignore a
+new field. The manifests of the zips on the server can then be written again
+with the new `openmodelicaup manifest`. A client that has installed a zip
+takes the new manifest of the same files as that of the installed build.
 
 ## Building
 
