@@ -9,7 +9,7 @@
 //! The trees share the files they have in common as hard links, so that a
 //! new version writes only what changed and any tree can be deleted.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -19,6 +19,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::elf;
 use crate::fetch::{self, Job};
 use crate::manifest::{Build, Index, Manifest, join_url};
 use crate::sys;
@@ -34,7 +35,7 @@ struct State {
     files: Vec<StateFile>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct StateFile {
     path: String,
     size: u64,
@@ -43,6 +44,17 @@ struct StateFile {
     exec: bool,
     /// The modification time after install, in nanoseconds since 1970.
     mtime: u64,
+}
+
+/// Whether `state` has the files of `manifest`, as for a manifest made again
+/// for the same zip.
+fn same_files(state: &State, manifest: &Manifest) -> bool {
+    let have: HashSet<(&str, &str, bool)> = (state.files.iter())
+        .map(|f| (f.path.as_str(), f.sha256.as_str(), f.exec))
+        .collect();
+    state.version == manifest.version
+        && state.files.len() == manifest.files.len()
+        && (manifest.files.iter()).all(|e| have.contains(&(e.path.as_str(), e.sha256.as_str(), e.exec)))
 }
 
 pub struct Updated {
@@ -103,12 +115,14 @@ fn link_one(candidates: &[(PathBuf, u64)], size: u64, dest: &Path) -> bool {
 /// The build of `channel` for this machine, and the URL of its manifest.
 /// The manifest URL of the build of `channel` for this computer, and whether
 /// it is the build without the GUI clients. That one also stands in for a
-/// build with them that the channel does not have.
+/// build with them that the channel does not have, or that needs newer glibc
+/// or libstdc++ versions than `system` has (empty: not known).
 pub fn find_build<'a>(
     index_url: &str,
     index: &'a Index,
     channel: &str,
     cli: bool,
+    system: &elf::Versions,
 ) -> Result<(String, &'a Build, bool)> {
     let builds = index
         .channels
@@ -121,12 +135,36 @@ pub fn find_build<'a>(
             .map(|p| if cli { format!("{p}-cli") } else { p.clone() });
         keys.find_map(|key| builds.get(&key))
     };
-    if let Some(build) = find(cli) {
-        return Ok((join_url(index_url, &build.manifest), build, cli));
+    let missing = |build: &Build| match build.requires.get(std::env::consts::ARCH) {
+        Some(needed) if !system.is_empty() => elf::missing(needed, system).join(", "),
+        _ => String::new(),
+    };
+    let found = |build: &'a Build, cli| Ok((join_url(index_url, &build.manifest), build, cli));
+    if !cli && let Some(build) = find(false) {
+        let needs = missing(build);
+        if needs.is_empty() {
+            return found(build, false);
+        }
+        return match find(true) {
+            Some(b) if missing(b).is_empty() => {
+                eprintln!(
+                    "channel {channel}: the build with the GUI clients needs {needs}; installing the command-line tools (--force installs it anyway)"
+                );
+                found(b, true)
+            }
+            Some(b) => bail!("channel {channel} needs {}; --force installs it anyway", missing(b)),
+            None => bail!("channel {channel} needs {needs}; --force installs it anyway"),
+        };
     }
-    if !cli && let Some(build) = find(true) {
-        eprintln!("channel {channel} has only the command-line tools for this computer");
-        return Ok((join_url(index_url, &build.manifest), build, true));
+    if let Some(build) = find(true) {
+        let needs = missing(build);
+        if !needs.is_empty() {
+            bail!("channel {channel} needs {needs}; --force installs it anyway");
+        }
+        if !cli {
+            eprintln!("channel {channel} has only the command-line tools for this computer");
+        }
+        return found(build, true);
     }
     let others: Vec<&str> = builds.keys().map(String::as_str).collect();
     bail!(
@@ -265,7 +303,15 @@ impl Store {
 
     /// Installs the newest build of `channel`. Without a channel, follows the
     /// current version (with `cli`, its CLI build).
-    pub fn update(&self, index_url: &str, channel: Option<&str>, cli: bool, keep: usize) -> Result<Updated> {
+    /// With `force`, without checking the glibc and libstdc++ versions.
+    pub fn update(
+        &self,
+        index_url: &str,
+        channel: Option<&str>,
+        cli: bool,
+        keep: usize,
+        force: bool,
+    ) -> Result<Updated> {
         self.clean()?;
         let installed = self.installed()?;
         let current = self.current();
@@ -287,7 +333,8 @@ impl Store {
         }
         let agent = fetch::agent();
         let index = Index::parse(&fetch::get(&agent, index_url)?)?;
-        let (manifest_url, build, cli) = find_build(index_url, &index, channel, cli)?;
+        let system = if force { elf::Versions::new() } else { elf::system() };
+        let (manifest_url, build, cli) = find_build(index_url, &index, channel, cli, &system)?;
         // The index names the manifest of the build, so an installed build
         // needs no download.
         let updated = match installed.iter().find(|(_, s)| s.manifest_sha256 == build.sha256) {
@@ -331,29 +378,41 @@ impl Store {
         };
         if let Some((name, _)) = installed.iter().find(|(_, s)| s.manifest_sha256 == manifest_sha256) {
             updated.name = name.clone();
-        } else {
-            let name = &updated.name;
-            if taken(name) && !self.delete(name) {
-                bail!("cannot replace {name}: a program from it runs");
-            }
-            let zip = join_url(manifest_url, &manifest.zip);
-            let files = self
-                .install(agent, &zip, &manifest, installed, &mut updated)
-                .inspect_err(|_| {
-                    self.discard(&updated.name);
-                })?;
-            let state = State {
-                channel: channel.to_owned(),
-                cli,
-                version: manifest.version.clone(),
-                created: manifest.created.clone(),
-                manifest_sha256,
-                files,
-            };
-            let path = self.state_path(&updated.name);
-            let tmp = path.with_extension("json.tmp");
-            fs::write(&tmp, serde_json::to_vec(&state)?).and_then(|()| fs::rename(&tmp, &path))?;
+            return Ok(updated);
         }
+        // A manifest made again for the zip of an installed build, e.g. by a
+        // newer openmodelicaup, only replaces the one in its state.
+        let same = installed
+            .iter()
+            .find(|(_, s)| s.channel == channel && s.cli == cli && same_files(s, &manifest));
+        let files = match same {
+            Some((name, state)) => {
+                updated.name = name.clone();
+                state.files.clone()
+            }
+            None => {
+                let name = &updated.name;
+                if taken(name) && !self.delete(name) {
+                    bail!("cannot replace {name}: a program from it runs");
+                }
+                let zip = join_url(manifest_url, &manifest.zip);
+                self.install(agent, &zip, &manifest, installed, &mut updated)
+                    .inspect_err(|_| {
+                        self.discard(&updated.name);
+                    })?
+            }
+        };
+        let state = State {
+            channel: channel.to_owned(),
+            cli,
+            version: manifest.version.clone(),
+            created: manifest.created.clone(),
+            manifest_sha256,
+            files,
+        };
+        let path = self.state_path(&updated.name);
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, serde_json::to_vec(&state)?).and_then(|()| fs::rename(&tmp, &path))?;
         Ok(updated)
     }
 
@@ -677,7 +736,7 @@ mod tests {
         let index = format!("{}/channels.json", serve(served.clone()));
         let store = Store::open(root.path()).unwrap();
 
-        let u = store.update(&index, None, false, 2).unwrap();
+        let u = store.update(&index, None, false, 2, false).unwrap();
         assert_eq!((u.name.as_str(), u.linked, u.fetched), ("latest-v1", 0, 4));
         assert_eq!(tree(&store, &u.name), files(&v1));
 
@@ -688,35 +747,92 @@ mod tests {
             Item::File("lib/big", &big, false),
         ];
         publish(&served, "latest", &v2, "v2", "2000");
-        let u = store.update(&index, None, false, 2).unwrap();
+        let u = store.update(&index, None, false, 2, false).unwrap();
         assert_eq!((u.name.as_str(), u.linked, u.fetched), ("latest-v2", 3, 1));
         assert_eq!(tree(&store, &u.name), files(&v2));
         assert_eq!(tree(&store, "latest-v1"), files(&v1));
         assert_eq!(store.current().as_deref(), Some("latest-v2"));
 
-        let u = store.update(&index, None, false, 2).unwrap();
+        let u = store.update(&index, None, false, 2, false).unwrap();
         assert_eq!((u.name.as_str(), u.linked, u.fetched), ("latest-v2", 0, 0));
         // The index names the installed build: the manifest is not needed.
         let manifest = served.lock().unwrap().remove("latest.manifest.json").unwrap();
-        let u = store.update(&index, None, false, 2).unwrap();
+        let u = store.update(&index, None, false, 2, false).unwrap();
         assert_eq!((u.name.as_str(), u.linked, u.fetched), ("latest-v2", 0, 0));
         served.lock().unwrap().insert("latest.manifest.json".into(), manifest);
 
         // A new build of the same version.
-        fs::write(root.path().join("current").join("include").join("x.h"), "changed").unwrap();
-        publish(&served, "latest", &v2, "v2", "3000");
-        let u = store.update(&index, None, false, 2).unwrap();
+        let v2b = [
+            Item::File("bin/omc", b"omc 2", true),
+            Item::File("include/x.h", b"x 2", false),
+            Item::File("empty", b"", false),
+            Item::File("lib/big", &big, false),
+        ];
+        publish(&served, "latest", &v2b, "v2", "3000");
+        let u = store.update(&index, None, false, 2, false).unwrap();
         assert_eq!((u.name.as_str(), u.linked, u.fetched), ("latest-v2-3000", 3, 1));
-        assert_eq!(tree(&store, &u.name), files(&v2));
+        assert_eq!(tree(&store, &u.name), files(&v2b));
+        // The manifest made again for the same files names the same build.
+        publish(&served, "latest", &v2b, "v2", "4000");
+        let u = store.update(&index, None, false, 2, false).unwrap();
+        assert_eq!((u.name.as_str(), u.linked, u.fetched), ("latest-v2-3000", 0, 0));
         let names: Vec<String> = store.installed().unwrap().into_iter().map(|(n, _)| n).collect();
         assert_eq!(names, ["latest-v2", "latest-v2-3000"]);
 
         store.set_default(Some("latest-v2")).unwrap();
         assert!(store.remove("latest-v2").is_err());
         store.remove("latest-v2-3000").unwrap();
-        assert!(store.update(&index, Some("../x"), false, 2).is_err());
-        let error = store.update(&index, Some("latest"), true, 2).err().unwrap().to_string();
+        assert!(store.update(&index, Some("../x"), false, 2, false).is_err());
+        let error = store
+            .update(&index, Some("latest"), true, 2, false)
+            .err()
+            .unwrap()
+            .to_string();
         assert!(error.contains("has no build for"), "{error}");
+    }
+
+    #[test]
+    fn checks_the_glibc_version() {
+        let (arch, platform) = (std::env::consts::ARCH, crate::platforms().remove(0));
+        let build = |glibc: &str| {
+            format!(r#"{{"manifest":"m","sha256":"s","version":"v","requires":{{"{arch}":{{"GLIBC":"{glibc}"}}}}}}"#)
+        };
+        let index = format!(
+            r#"{{"format":2,"channels":{{"latest":{{"{platform}":{},"{platform}-cli":{}}}}}}}"#,
+            build("2.34"),
+            build("2.28")
+        );
+        let index = Index::parse(index.as_bytes()).unwrap();
+        let system = |glibc: &str| elf::Versions::from([("GLIBC".to_owned(), glibc.to_owned())]);
+        let cli =
+            |glibc: &str| find_build("http://x/channels.json", &index, "latest", false, &system(glibc)).map(|b| b.2);
+        assert!(!cli("2.39").unwrap());
+        assert!(cli("2.28").unwrap());
+        let error = cli("2.17").unwrap_err().to_string();
+        assert!(error.contains("GLIBC 2.28 (this computer has 2.17)"), "{error}");
+        let unknown = find_build("http://x/channels.json", &index, "latest", false, &elf::Versions::new());
+        assert!(!unknown.unwrap().2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn force_skips_the_check() {
+        let root = tempfile::tempdir().unwrap();
+        let served = Files::default();
+        publish(&served, "latest", &[Item::File("bin/omc", b"omc", true)], "v1", "1000");
+        {
+            let mut files = served.lock().unwrap();
+            let index = String::from_utf8(files["channels.json"].clone()).unwrap();
+            let requires = format!(r#","requires":{{"{}":{{"GLIBC":"99.0"}}}}}}"#, std::env::consts::ARCH);
+            let index = index.replacen(r#""version":"v1"}"#, &format!(r#""version":"v1"{requires}"#), 1);
+            files.insert("channels.json".into(), index.into_bytes());
+        }
+        let index = format!("{}/channels.json", serve(served.clone()));
+        let store = Store::open(root.path()).unwrap();
+        let error = store.update(&index, None, false, 2, false).err().unwrap().to_string();
+        assert!(error.contains("GLIBC 99.0") && error.contains("--force"), "{error}");
+        let u = store.update(&index, None, false, 2, true).unwrap();
+        assert_eq!(u.name, "latest-v1");
     }
 
     #[test]
@@ -739,9 +855,9 @@ mod tests {
         }
         let index = format!("{}/channels.json", serve(served.clone()));
         let store = Store::open(root.path()).unwrap();
-        let u = store.update(&index, Some("1.27"), false, 2).unwrap();
+        let u = store.update(&index, Some("1.27"), false, 2, false).unwrap();
         assert_eq!(u.name, "1.27-cli-v1.27.2");
-        let u = store.update(&index, None, false, 2).unwrap();
+        let u = store.update(&index, None, false, 2, false).unwrap();
         assert_eq!((u.name.as_str(), u.fetched), ("1.27-cli-v1.27.2", 0));
     }
 
@@ -761,7 +877,7 @@ mod tests {
         publish(&served, "latest", &items, "v1", "1000");
         let index = format!("{}/channels.json", serve(served.clone()));
         let store = Store::open(root.path()).unwrap();
-        store.update(&index, None, false, 2).unwrap();
+        store.update(&index, None, false, 2, false).unwrap();
         let current = root.path().join("current");
         assert_eq!(
             fs::read_link(current.join("lib/libx.so")).unwrap(),
@@ -775,7 +891,7 @@ mod tests {
         assert_eq!((mode("bin/omc"), mode("lib/libx.so.1")), (0o111, 0));
 
         publish(&served, "latest", &items, "v2", "2000");
-        let u = store.update(&index, None, false, 2).unwrap();
+        let u = store.update(&index, None, false, 2, false).unwrap();
         assert_eq!((u.linked, u.fetched), (3, 0));
         assert_eq!(
             fs::read_link(current.join("lib/libx.so")).unwrap(),
@@ -842,13 +958,13 @@ mod tests {
         fs::create_dir_all(root.path().join("bin")).unwrap();
         fs::write(root.path().join("bin").join("mine"), "#!/bin/sh\n# mine\n").unwrap();
 
-        store.update(&index, None, false, 2).unwrap();
+        store.update(&index, None, false, 2, false).unwrap();
         assert_eq!(launchers(root.path()), ["mine", "omc", "omc-latest"]);
         assert_eq!(run(root.path(), "omc"), home("latest-v2.0.0-dev-1-gabc"));
 
         let items = [Item::File(&omc, script, true), Item::File(&oms, script, true)];
         publish(&served, "1.27", &items, "v1.27.2", "2000");
-        store.update(&index, Some("1.27"), false, 2).unwrap();
+        store.update(&index, Some("1.27"), false, 2, false).unwrap();
         assert_eq!(
             launchers(root.path()),
             [
@@ -884,7 +1000,7 @@ mod tests {
         let store = Store::open(root.path()).unwrap();
         let update = |channel: &str, version: &str, created: &str| {
             publish(&served, channel, &items, version, created);
-            store.update(&index, Some(channel), false, 2).unwrap();
+            store.update(&index, Some(channel), false, 2, false).unwrap();
             store.current().unwrap()
         };
         // The newest release, whatever was installed last.

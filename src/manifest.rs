@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
-use std::io::{self, BufReader, Read};
+use std::io::{BufReader, Read};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,6 +11,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zip::CompressionMethod;
+
+use crate::elf::{self, Versions};
 
 pub const FORMAT: u32 = 1;
 /// The format of the channel index.
@@ -28,6 +30,10 @@ pub struct Manifest {
     pub files: Vec<Entry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<Link>,
+    /// By architecture, the highest versions of glibc and libstdc++ that the
+    /// ELF files need.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub requires: BTreeMap<String, Versions>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -71,6 +77,9 @@ pub struct Build {
     pub manifest: String,
     pub sha256: String,
     pub version: String,
+    /// The requires of the manifest.
+    #[serde(default)]
+    pub requires: BTreeMap<String, Versions>,
 }
 
 impl Index {
@@ -175,7 +184,7 @@ impl Manifest {
         let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
         let zip_size = file.metadata()?.len();
         let mut archive = zip::ZipArchive::new(BufReader::new(file))?;
-        let (mut files, mut links) = (Vec::new(), Vec::new());
+        let (mut files, mut links, mut requires) = (Vec::new(), Vec::new(), BTreeMap::new());
         for i in 0..archive.len() {
             let mut f = archive.by_index(i)?;
             let path = f.name().to_owned();
@@ -196,9 +205,13 @@ impl Manifest {
             let offset = f.data_start().with_context(|| format!("no data offset for {path}"))?;
             let (size, length) = (f.size(), f.compressed_size());
             let exec = f.unix_mode().is_some_and(|m| m & 0o111 != 0);
-            let mut sha256 = Sha256::new();
-            io::copy(&mut f, &mut sha256).with_context(|| format!("cannot read {path}"))?;
-            let sha256 = crate::fetch::hex(&sha256.finalize());
+            let mut data = Vec::with_capacity(size.try_into().unwrap_or(0));
+            f.read_to_end(&mut data)
+                .with_context(|| format!("cannot read {path}"))?;
+            let sha256 = crate::fetch::hex(&Sha256::digest(&data));
+            if let Some((arch, needed)) = elf::needs(&data) {
+                elf::merge(requires.entry(arch.to_owned()).or_default(), needed);
+            }
             files.push(Entry {
                 path,
                 size,
@@ -218,6 +231,7 @@ impl Manifest {
             zip_size,
             files,
             links,
+            requires,
         };
         m.check()?;
         Ok(m)
@@ -284,6 +298,27 @@ fn stamp(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn records_the_glibc_version() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zip.start_file("bin/omc", options).unwrap();
+        zip.write_all(&std::fs::read(std::env::current_exe().unwrap()).unwrap())
+            .unwrap();
+        zip.start_file("README", options).unwrap();
+        zip.write_all(b"text").unwrap();
+        zip.finish().unwrap();
+        let m = Manifest::of_zip(&path, "a.zip", Some("v1")).unwrap();
+        let glibc = &m.requires[std::env::consts::ARCH]["GLIBC"];
+        assert!(glibc.starts_with("2."), "{glibc}");
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(Manifest::parse(json.as_bytes()).unwrap().requires == m.requires);
+    }
 
     fn manifest(files: &str, links: &str) -> Result<Manifest> {
         let json = format!(
