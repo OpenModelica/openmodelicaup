@@ -228,15 +228,37 @@ pub fn launcher(name: &str, _home: &Path, program: &Path) -> Option<(String, Str
 
 /// On Windows, the launcher also sets OPENMODELICAHOME: the installer sets it
 /// for all programs, and the C omc of the releases reads it before its path.
+/// A batch file waits for a GUI program, and its console stays open with it:
+/// `start` does not wait.
 #[cfg(windows)]
 pub fn launcher(name: &str, home: &Path, program: &Path) -> Option<(String, String)> {
     let quote = |p: &Path| Some(p.to_str()?.replace('%', "%%"));
     let text = format!(
-        "@echo off\r\nrem {LAUNCHER}\r\nsetlocal\r\nset \"OPENMODELICAHOME={}\"\r\n\"{}\" %*\r\n",
+        "@echo off\r\nrem {LAUNCHER}\r\nsetlocal\r\nset \"OPENMODELICAHOME={}\"\r\n{}\"{}\" %*\r\n",
         quote(home)?,
+        if gui(program) { "start \"\" " } else { "" },
         quote(program)?
     );
     Some((format!("{name}.cmd"), text))
+}
+
+/// Whether the subsystem in the PE header of `exe` is Windows GUI.
+#[cfg(windows)]
+fn gui(exe: &Path) -> bool {
+    use std::io::Read;
+    let mut header = Vec::new();
+    if fs::File::open(exe)
+        .and_then(|f| f.take(4096).read_to_end(&mut header))
+        .is_err()
+    {
+        return false;
+    }
+    let bytes = |at: usize, n: usize| header.get(at..at + n);
+    let Some(pe) = bytes(0x3c, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize) else {
+        return false;
+    };
+    const IMAGE_SUBSYSTEM_WINDOWS_GUI: u16 = 2;
+    bytes(pe, 4) == Some(b"PE\0\0") && bytes(pe + 0x5c, 2) == Some(&IMAGE_SUBSYSTEM_WINDOWS_GUI.to_le_bytes())
 }
 
 /// Writes the launcher `path` through a rename, so that a launcher never runs
@@ -262,5 +284,14 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         assert!(super::in_use(exe.parent().unwrap()));
         assert!(!super::in_use(tempfile::tempdir().unwrap().path()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn starts_gui_programs() {
+        let system = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap()).join("System32");
+        let text = |exe: &str| super::launcher("p", &system, &system.join(exe)).unwrap().1;
+        assert!(text("notepad.exe").contains("start \"\" \""));
+        assert!(!text("cmd.exe").contains("start"));
     }
 }

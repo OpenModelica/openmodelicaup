@@ -385,7 +385,7 @@ impl Store {
         updated.linked = manifest.files.len() - jobs.len();
         updated.fetched = jobs.len();
         let mb = jobs.iter().map(|j| j.entry.length).sum::<u64>() as f64 / 1e6;
-        println!(
+        eprintln!(
             "{}: {} files are installed already, {} to download ({mb:.1} MB)",
             updated.name, updated.linked, updated.fetched
         );
@@ -420,7 +420,7 @@ impl Store {
             .filter(|(_, s)| s.channel == channel && s.cli == cli);
         for (name, _) in same.skip(keep) {
             if Some(name) != current.as_ref() && !self.delete(name) {
-                println!("kept {name}: a program from it runs");
+                eprintln!("kept {name}: a program from it runs");
             }
         }
         Ok(())
@@ -528,7 +528,7 @@ impl Store {
                 continue;
             }
             if path.exists() && !ours(&path) {
-                println!("kept {}: it is not a launcher", path.display());
+                eprintln!("kept {}: it is not a launcher", path.display());
                 continue;
             }
             sys::write_launcher(&path, text).with_context(|| format!("cannot write {}", path.display()))?;
