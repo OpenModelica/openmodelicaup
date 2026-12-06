@@ -8,12 +8,16 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
 
 use manifest::{Index, Manifest};
 use settings::Settings;
 use store::Store;
 
 const INDEX: &str = "https://build.openmodelica.org/omc/builds/channels.json";
+/// Where self update, install.sh and install.ps1 find the newest release;
+/// $OPENMODELICAUP_DOWNLOAD replaces it.
+const RELEASES: &str = "https://github.com/OpenModelica/openmodelicaup/releases/latest/download";
 
 const USAGE: &str = "\
 usage: openmodelicaup [--root DIR] [--index URL] COMMAND
@@ -44,7 +48,10 @@ commands:
       List the channels that have a build for this computer.
   self install
       Copy this program to DIR/bin, next to the launchers. install.sh and
-      install.ps1 of the releases use it to install and update it.
+      install.ps1 of the releases use it.
+  self update
+      Replace this program with the one of the newest release, if they
+      differ.
   settings [KEY VALUE | KEY --unset]
       Show the settings, or change one in the settings file: root or index.
   manifest ZIP [--zip-url URL] [--build-version VERSION] [-o FILE]
@@ -233,6 +240,50 @@ fn install_self(exe: &Path, root: &Path) -> Result<PathBuf> {
     Ok(dest)
 }
 
+/// The name of this program in the releases.
+fn release_asset() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Some("openmodelicaup-x86_64-linux"),
+        ("linux", "aarch64") => Some("openmodelicaup-aarch64-linux"),
+        ("macos", _) => Some("openmodelicaup-macos-universal"),
+        ("windows", "x86_64") => Some("openmodelicaup-x86_64-windows.exe"),
+        _ => None,
+    }
+}
+
+/// Replaces this program with the one of the newest release, unless their
+/// SHA-256 is the same.
+fn self_update() -> Result<()> {
+    let asset = release_asset().context("there is no release for this computer")?;
+    let url = env("OPENMODELICAUP_DOWNLOAD").unwrap_or_else(|| RELEASES.to_owned());
+    let agent = fetch::agent();
+    let sums = String::from_utf8(fetch::get(&agent, &format!("{url}/SHA256SUMS"))?)?;
+    let expected = sums
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .find(|(_, name)| name.trim_start().trim_start_matches('*') == asset)
+        .map(|(hash, _)| hash.to_owned())
+        .with_context(|| format!("SHA256SUMS has no {asset}"))?;
+    let exe = std::env::current_exe().context("cannot find this program")?;
+    let old = std::fs::read(&exe).with_context(|| format!("cannot read {}", exe.display()))?;
+    if fetch::hex(&Sha256::digest(&old)) == expected {
+        eprintln!("openmodelicaup {} is up to date", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    let new = fetch::get(&agent, &format!("{url}/{asset}"))?;
+    if fetch::hex(&Sha256::digest(&new)) != expected {
+        bail!("{asset} does not match SHA256SUMS");
+    }
+    sys::replace_exe(&exe, &new).with_context(|| format!("cannot replace {}", exe.display()))?;
+    let version = std::process::Command::new(&exe).arg("--version").output()?.stdout;
+    eprintln!(
+        "updated {}: {}",
+        exe.display(),
+        String::from_utf8_lossy(&version).trim()
+    );
+    Ok(())
+}
+
 /// The store at root, which only update creates.
 fn installed(root: &Path) -> Result<Store> {
     if !root.join("versions").is_dir() {
@@ -242,6 +293,9 @@ fn installed(root: &Path) -> Result<Store> {
 }
 
 fn run() -> Result<()> {
+    if let Ok(exe) = std::env::current_exe() {
+        sys::remove_old_exe(&exe);
+    }
     let mut args = std::env::args().skip(1);
     let mut o = Options {
         root: None,
@@ -312,6 +366,7 @@ fn run() -> Result<()> {
         }
         (["remove", name], false) => installed(&o.root(&s)?.value)?.remove(name)?,
         (["channels"], false) => channels(&o.index(&s)?.value)?,
+        (["self", "update"], false) => self_update()?,
         (["self", "install"], false) => {
             let root = o.root(&s)?.value;
             let exe = std::env::current_exe().context("cannot find this program")?;

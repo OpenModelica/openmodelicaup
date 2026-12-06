@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Points `link` at the directory `target`: a junction on Windows, which needs
 /// no privilege, and a relative symbolic link elsewhere.
@@ -277,6 +277,41 @@ pub fn write_launcher(path: &Path, text: &str) -> io::Result<()> {
     fs::rename(&tmp, path)
 }
 
+/// Replaces the running program `exe` with `data`. Windows does not let a
+/// running program be written or deleted, but it lets it be renamed: the old
+/// one moves aside, and remove_old_exe deletes it at the next start.
+pub fn replace_exe(exe: &Path, data: &[u8]) -> io::Result<()> {
+    let new = aside(exe, "new");
+    fs::write(&new, data)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&new, fs::Permissions::from_mode(0o755))?;
+    }
+    if cfg!(windows) {
+        let old = aside(exe, "old");
+        let _ = fs::remove_file(&old);
+        fs::rename(exe, &old)?;
+        if let Err(e) = fs::rename(&new, exe) {
+            let _ = fs::rename(&old, exe);
+            return Err(e);
+        }
+        return Ok(());
+    }
+    fs::rename(&new, exe)
+}
+
+fn aside(exe: &Path, what: &str) -> PathBuf {
+    exe.with_file_name(format!(".openmodelicaup.{what}{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// Deletes the program that replace_exe moved aside.
+pub fn remove_old_exe(exe: &Path) {
+    if cfg!(windows) {
+        let _ = fs::remove_file(aside(exe, "old"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -284,6 +319,19 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         assert!(super::in_use(exe.parent().unwrap()));
         assert!(!super::in_use(tempfile::tempdir().unwrap().path()));
+    }
+
+    #[test]
+    fn replaces_a_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir
+            .path()
+            .join(format!("openmodelicaup{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&exe, "old").unwrap();
+        super::replace_exe(&exe, b"new").unwrap();
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "new");
+        super::remove_old_exe(&exe);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[cfg(windows)]
