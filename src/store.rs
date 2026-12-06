@@ -3,11 +3,13 @@
 //!   versions/<name>/      an install tree
 //!   versions/<name>.json  its state; a tree without one is incomplete
 //!   current               the link to the current version
+//!   default               the version or channel that `default` chose
+//!   bin/                  launchers of the programs of the versions
 //!
 //! The trees share the files they have in common as hard links, so that a
 //! new version writes only what changed and any tree can be deleted.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -18,13 +20,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::fetch::{self, Job};
-use crate::manifest::{Index, Manifest, join_url};
+use crate::manifest::{Build, Index, Manifest, join_url};
 use crate::sys;
 
 #[derive(Serialize, Deserialize)]
 struct State {
     channel: String,
     cli: bool,
+    #[serde(default)]
+    version: String,
     created: String,
     manifest_sha256: String,
     files: Vec<StateFile>,
@@ -53,6 +57,26 @@ pub struct Store {
     _lock: File,
 }
 
+/// The numbers of a release version such as v1.27.2; None for a build
+/// between releases (v1.28.0-dev-2214-g86199a88e7, v1.28.0-beta.1).
+fn release(version: &str) -> Option<Vec<u64>> {
+    let v = version.strip_prefix('v').unwrap_or(version);
+    v.split('.').map(|n| n.parse().ok()).collect()
+}
+
+/// The version of `name`; older states have it only in the name.
+fn version_of(name: &str, state: &State) -> String {
+    if !state.version.is_empty() {
+        return state.version.clone();
+    }
+    let rest = (name.strip_prefix(&format!("{}-cli-", state.channel)))
+        .or_else(|| name.strip_prefix(&format!("{}-", state.channel)))
+        .unwrap_or(name);
+    rest.strip_suffix(&format!("-{}", state.created))
+        .unwrap_or(rest)
+        .to_owned()
+}
+
 fn mtime(md: &fs::Metadata) -> u64 {
     md.modified()
         .ok()
@@ -76,8 +100,8 @@ fn link_one(candidates: &[(PathBuf, u64)], size: u64, dest: &Path) -> bool {
     })
 }
 
-/// The manifest URL of the build of `channel` for this machine.
-pub fn find_build(index_url: &str, index: &Index, channel: &str, cli: bool) -> Result<String> {
+/// The build of `channel` for this machine, and the URL of its manifest.
+pub fn find_build<'a>(index_url: &str, index: &'a Index, channel: &str, cli: bool) -> Result<(String, &'a Build)> {
     let builds = index
         .channels
         .get(channel)
@@ -86,8 +110,8 @@ pub fn find_build(index_url: &str, index: &Index, channel: &str, cli: bool) -> R
     let wanted = platforms
         .iter()
         .map(|p| if cli { format!("{p}-cli") } else { p.clone() });
-    if let Some(url) = wanted.into_iter().find_map(|key| builds.get(&key)) {
-        return Ok(join_url(index_url, url));
+    if let Some(build) = wanted.into_iter().find_map(|key| builds.get(&key)) {
+        return Ok((join_url(index_url, &build.manifest), build));
     }
     let others: Vec<&str> = builds.keys().map(String::as_str).collect();
     bail!(
@@ -146,7 +170,7 @@ impl Store {
         Ok(out)
     }
 
-    fn current(&self) -> Option<String> {
+    pub fn current(&self) -> Option<String> {
         let target = fs::read_link(self.root.join("current")).ok()?;
         Some(target.file_name()?.to_str()?.to_owned())
     }
@@ -154,6 +178,36 @@ impl Store {
     fn set_current(&self, name: &str) -> Result<()> {
         let link = self.root.join("current");
         sys::replace_link(&link, &self.versions.join(name)).with_context(|| format!("cannot link {}", link.display()))
+    }
+
+    /// The version or channel that `default` chose.
+    fn chosen(&self) -> Option<String> {
+        let chosen = fs::read_to_string(self.root.join("default")).ok()?;
+        Some(chosen.trim().to_owned()).filter(|c| !c.is_empty())
+    }
+
+    /// The version that should be current: the one that `default` chose, or
+    /// the newest of the channel it chose; else the newest release, else the
+    /// newest build.
+    fn wanted(&self, installed: &[(String, State)]) -> Option<String> {
+        if let Some(chosen) = self.chosen()
+            && let Some((name, _)) = (installed.iter().rev()).find(|(n, s)| *n == chosen || s.channel == chosen)
+        {
+            return Some(name.clone());
+        }
+        let releases = installed
+            .iter()
+            .filter_map(|(n, s)| Some((release(&version_of(n, s))?, n)));
+        let newest = releases.max_by(|a, b| a.0.cmp(&b.0)).map(|(_, n)| n);
+        newest.or(installed.last().map(|(n, _)| n)).cloned()
+    }
+
+    /// Points `current` at the version that should be current.
+    fn select_current(&self) -> Result<()> {
+        match self.wanted(&self.installed()?) {
+            Some(name) if self.current().as_ref() != Some(&name) => self.set_current(&name),
+            _ => Ok(()),
+        }
     }
 
     /// Moves the tree of `name` aside, so that it goes at once, and deletes it.
@@ -194,8 +248,8 @@ impl Store {
         Ok(())
     }
 
-    /// Installs the newest build of `channel` and makes it current. Without a
-    /// channel, follows the current version (with `cli`, its CLI build).
+    /// Installs the newest build of `channel`. Without a channel, follows the
+    /// current version (with `cli`, its CLI build).
     pub fn update(&self, index_url: &str, channel: Option<&str>, cli: bool, keep: usize) -> Result<Updated> {
         self.clean()?;
         let installed = self.installed()?;
@@ -218,8 +272,34 @@ impl Store {
         }
         let agent = fetch::agent();
         let index = Index::parse(&fetch::get(&agent, index_url)?)?;
-        let manifest_url = find_build(index_url, &index, channel, cli)?;
-        let bytes = fetch::get(&agent, &manifest_url)?;
+        let (manifest_url, build) = find_build(index_url, &index, channel, cli)?;
+        // The index names the manifest of the build, so an installed build
+        // needs no download.
+        let updated = match installed.iter().find(|(_, s)| s.manifest_sha256 == build.sha256) {
+            Some((name, _)) => Updated {
+                name: name.clone(),
+                linked: 0,
+                fetched: 0,
+            },
+            None => self.fetch_build(&agent, &manifest_url, channel, cli, &installed)?,
+        };
+        self.select_current()?;
+        self.prune(channel, cli, keep)?;
+        self.launchers()?;
+        Ok(updated)
+    }
+
+    /// Installs the build whose manifest is at `manifest_url`, unless it is
+    /// installed: the index may be older than the manifest.
+    fn fetch_build(
+        &self,
+        agent: &ureq::Agent,
+        manifest_url: &str,
+        channel: &str,
+        cli: bool,
+        installed: &[(String, State)],
+    ) -> Result<Updated> {
+        let bytes = fetch::get(agent, manifest_url)?;
         let manifest_sha256 = fetch::hex(&Sha256::digest(&bytes));
         let manifest = Manifest::parse(&bytes)?;
         // A new build of an installed version goes beside it, so that its files
@@ -241,15 +321,16 @@ impl Store {
             if taken(name) && !self.delete(name) {
                 bail!("cannot replace {name}: a program from it runs");
             }
-            let zip = join_url(&manifest_url, &manifest.zip);
+            let zip = join_url(manifest_url, &manifest.zip);
             let files = self
-                .install(&agent, &zip, &manifest, &installed, &mut updated)
+                .install(agent, &zip, &manifest, installed, &mut updated)
                 .inspect_err(|_| {
                     self.discard(&updated.name);
                 })?;
             let state = State {
                 channel: channel.to_owned(),
                 cli,
+                version: manifest.version.clone(),
                 created: manifest.created.clone(),
                 manifest_sha256,
                 files,
@@ -258,10 +339,6 @@ impl Store {
             let tmp = path.with_extension("json.tmp");
             fs::write(&tmp, serde_json::to_vec(&state)?).and_then(|()| fs::rename(&tmp, &path))?;
         }
-        if self.current().as_ref() != Some(&updated.name) {
-            self.set_current(&updated.name)?;
-        }
-        self.prune(channel, cli, keep)?;
         Ok(updated)
     }
 
@@ -354,28 +431,107 @@ impl Store {
         for (name, _) in self.installed()? {
             println!("{} {name}", if Some(&name) == current.as_ref() { '*' } else { ' ' });
         }
-        Ok(())
-    }
-
-    fn find(&self, name: &str) -> Result<()> {
-        if !self.installed()?.iter().any(|(n, _)| n == name) {
-            bail!("{name} is not installed; see openmodelicaup list");
+        match self.chosen() {
+            Some(chosen) => println!("default: {chosen}"),
+            None => println!("default: the newest release"),
         }
         Ok(())
     }
 
-    pub fn set_default(&self, name: &str) -> Result<()> {
-        self.find(name)?;
-        self.set_current(name)
+    /// Chooses the version or the channel that is current; None goes back to
+    /// the newest release.
+    pub fn set_default(&self, name: Option<&str>) -> Result<()> {
+        let path = self.root.join("default");
+        match name {
+            Some(name) => {
+                if !self.installed()?.iter().any(|(n, s)| n == name || s.channel == name) {
+                    bail!("no installed version or channel is {name}; see openmodelicaup list");
+                }
+                let tmp = path.with_extension("tmp");
+                fs::write(&tmp, format!("{name}\n")).and_then(|()| fs::rename(&tmp, &path))?;
+            }
+            None => match fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            },
+        }
+        self.select_current()?;
+        self.launchers()
     }
 
     pub fn remove(&self, name: &str) -> Result<()> {
-        self.find(name)?;
+        let installed = self.installed()?;
+        if !installed.iter().any(|(n, _)| n == name) {
+            bail!("{name} is not installed; see openmodelicaup list");
+        }
+        if self.chosen().as_deref() == Some(name) {
+            bail!("{name} is the default; choose another with openmodelicaup default");
+        }
         if self.current().as_deref() == Some(name) {
-            bail!("{name} is the current version");
+            let rest: Vec<(String, State)> = installed.into_iter().filter(|(n, _)| n != name).collect();
+            match self.wanted(&rest) {
+                Some(other) => self.set_current(&other)?,
+                None => sys::remove_link(&self.root.join("current"))?,
+            }
         }
         if !self.delete(name) {
+            self.select_current()?;
             bail!("cannot remove {name}: a program from it runs");
+        }
+        self.launchers()
+    }
+
+    /// Writes a launcher in bin/ for each program in the bin/ of the versions:
+    /// <program>-<channel> runs the newest version of the channel that has the
+    /// program, <program> the current version. Deletes the launchers that
+    /// nothing needs any more; leaves the other files.
+    fn launchers(&self) -> Result<()> {
+        let bin = self.root.join("bin");
+        let current = self.current();
+        let mut wanted = BTreeMap::new();
+        for (name, state) in self.installed()? {
+            let home = self.versions.join(&name);
+            let Ok(entries) = fs::read_dir(home.join("bin")) else {
+                continue;
+            };
+            for path in entries.flatten().map(|e| e.path()) {
+                let Some(program) = sys::program(&path) else {
+                    continue;
+                };
+                let mut names = vec![format!("{program}-{}", state.channel)];
+                if current.as_ref() == Some(&name) {
+                    names.push(program);
+                }
+                for launcher in names.iter().filter_map(|n| sys::launcher(n, &home, &path)) {
+                    wanted.insert(launcher.0, launcher.1);
+                }
+            }
+        }
+        let ours = |path: &Path| {
+            fs::read_to_string(path).is_ok_and(|t| t.lines().nth(1).is_some_and(|l| l.ends_with(sys::LAUNCHER)))
+        };
+        if let Ok(entries) = fs::read_dir(&bin) {
+            for path in entries.flatten().map(|e| e.path()) {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                if !wanted.contains_key(name) && ours(&path) {
+                    fs::remove_file(&path).with_context(|| format!("cannot delete {}", path.display()))?;
+                }
+            }
+        }
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        fs::create_dir_all(&bin).with_context(|| format!("cannot create {}", bin.display()))?;
+        for (name, text) in &wanted {
+            let path = bin.join(name);
+            if fs::read_to_string(&path).ok().as_ref() == Some(text) {
+                continue;
+            }
+            if path.exists() && !ours(&path) {
+                println!("kept {}: it is not a launcher", path.display());
+                continue;
+            }
+            sys::write_launcher(&path, text).with_context(|| format!("cannot write {}", path.display()))?;
         }
         Ok(())
     }
@@ -437,20 +593,36 @@ mod tests {
         url
     }
 
-    /// Publishes a build of `items` the way CI does: an immutable zip and a
-    /// manifest that names it.
-    fn publish(files: &Files, items: &[Item], version: &str, created: &str) {
+    /// Publishes a build of `items` in `channel` the way CI does: an immutable
+    /// zip and a manifest that names it.
+    fn publish(files: &Files, channel: &str, items: &[Item], version: &str, created: &str) {
         let dir = tempfile::tempdir().unwrap();
-        let zip = dir.path().join(format!("om-{created}.zip"));
+        let name = format!("om-{channel}-{created}.zip");
+        let zip = dir.path().join(&name);
         write_zip(&zip, items);
-        let mut manifest = Manifest::of_zip(&zip, &format!("om-{created}.zip"), Some(version)).unwrap();
+        let mut manifest = Manifest::of_zip(&zip, &name, Some(version)).unwrap();
         manifest.created = created.to_owned();
         let mut files = files.lock().unwrap();
-        files.insert(format!("om-{created}.zip"), fs::read(&zip).unwrap());
-        files.insert("om.zip.manifest.json".into(), serde_json::to_vec(&manifest).unwrap());
+        files.insert(name, fs::read(&zip).unwrap());
+        files.insert(
+            format!("{channel}.manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        );
         let platform = crate::platforms().pop().unwrap();
-        let index =
-            format!(r#"{{"format":1,"channels":{{"latest":{{"{platform}":"builds/latest/om.zip.manifest.json"}}}}}}"#);
+        let channels: Vec<String> = (files.iter())
+            .filter_map(|(k, bytes)| Some((k.strip_suffix(".manifest.json")?, bytes)))
+            .map(|(c, bytes)| {
+                let (sha256, version) = (
+                    fetch::hex(&Sha256::digest(bytes)),
+                    Manifest::parse(bytes).unwrap().version,
+                );
+                let build = format!(
+                    r#"{{"manifest":"builds/{c}/{c}.manifest.json","sha256":"{sha256}","version":"{version}"}}"#
+                );
+                format!(r#""{c}":{{"{platform}":{build}}}"#)
+            })
+            .collect();
+        let index = format!(r#"{{"format":2,"channels":{{{}}}}}"#, channels.join(","));
         files.insert("channels.json".into(), index.into_bytes());
     }
 
@@ -486,7 +658,7 @@ mod tests {
             Item::File("lib/big", &big, false),
         ];
         let served = Files::default();
-        publish(&served, &v1, "v1", "1000");
+        publish(&served, "latest", &v1, "v1", "1000");
         let index = format!("{}/channels.json", serve(served.clone()));
         let store = Store::open(root.path()).unwrap();
 
@@ -500,7 +672,7 @@ mod tests {
             Item::File("empty", b"", false),
             Item::File("lib/big", &big, false),
         ];
-        publish(&served, &v2, "v2", "2000");
+        publish(&served, "latest", &v2, "v2", "2000");
         let u = store.update(&index, None, false, 2).unwrap();
         assert_eq!((u.name.as_str(), u.linked, u.fetched), ("latest-v2", 3, 1));
         assert_eq!(tree(&store, &u.name), files(&v2));
@@ -509,17 +681,22 @@ mod tests {
 
         let u = store.update(&index, None, false, 2).unwrap();
         assert_eq!((u.name.as_str(), u.linked, u.fetched), ("latest-v2", 0, 0));
+        // The index names the installed build: the manifest is not needed.
+        let manifest = served.lock().unwrap().remove("latest.manifest.json").unwrap();
+        let u = store.update(&index, None, false, 2).unwrap();
+        assert_eq!((u.name.as_str(), u.linked, u.fetched), ("latest-v2", 0, 0));
+        served.lock().unwrap().insert("latest.manifest.json".into(), manifest);
 
         // A new build of the same version.
         fs::write(root.path().join("current").join("include").join("x.h"), "changed").unwrap();
-        publish(&served, &v2, "v2", "3000");
+        publish(&served, "latest", &v2, "v2", "3000");
         let u = store.update(&index, None, false, 2).unwrap();
         assert_eq!((u.name.as_str(), u.linked, u.fetched), ("latest-v2-3000", 3, 1));
         assert_eq!(tree(&store, &u.name), files(&v2));
         let names: Vec<String> = store.installed().unwrap().into_iter().map(|(n, _)| n).collect();
         assert_eq!(names, ["latest-v2", "latest-v2-3000"]);
 
-        store.set_default("latest-v2").unwrap();
+        store.set_default(Some("latest-v2")).unwrap();
         assert!(store.remove("latest-v2").is_err());
         store.remove("latest-v2-3000").unwrap();
         assert!(store.update(&index, Some("../x"), false, 2).is_err());
@@ -540,7 +717,7 @@ mod tests {
             Item::File("A.framework/Versions/A/A", b"macho", true),
         ];
         let served = Files::default();
-        publish(&served, &items, "v1", "1000");
+        publish(&served, "latest", &items, "v1", "1000");
         let index = format!("{}/channels.json", serve(served.clone()));
         let store = Store::open(root.path()).unwrap();
         store.update(&index, None, false, 2).unwrap();
@@ -556,12 +733,144 @@ mod tests {
         let mode = |p: &str| fs::metadata(current.join(p)).unwrap().permissions().mode() & 0o111;
         assert_eq!((mode("bin/omc"), mode("lib/libx.so.1")), (0o111, 0));
 
-        publish(&served, &items, "v2", "2000");
+        publish(&served, "latest", &items, "v2", "2000");
         let u = store.update(&index, None, false, 2).unwrap();
         assert_eq!((u.linked, u.fetched), (3, 0));
         assert_eq!(
             fs::read_link(current.join("lib/libx.so")).unwrap(),
             Path::new("libx.so.1")
         );
+    }
+
+    /// The launchers in bin/, without .cmd.
+    fn launchers(root: &Path) -> Vec<String> {
+        let mut names: Vec<String> = (fs::read_dir(root.join("bin")).unwrap().flatten())
+            .map(|e| e.file_name().into_string().unwrap())
+            .map(|n| n.strip_suffix(".cmd").map_or(n.clone(), str::to_owned))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A stand-in program that prints its home: a script that prints the
+    /// directory above its own, or cmd.exe run as `cmd /c set OPENMODELICAHOME`.
+    fn stand_in() -> Vec<u8> {
+        if cfg!(windows) {
+            fs::read(r"C:\Windows\System32\cmd.exe").unwrap()
+        } else {
+            b"#!/bin/sh\necho \"$(dirname \"$(dirname \"$0\")\")\" \"$@\"\n".to_vec()
+        }
+    }
+
+    /// The home of the program that a launcher runs.
+    fn run(root: &Path, launcher: &str) -> String {
+        let bin = root.join("bin");
+        let out = if cfg!(windows) {
+            let mut c = std::process::Command::new(bin.join(format!("{launcher}.cmd")));
+            c.args(["/c", "set", "OPENMODELICAHOME"]).output().unwrap()
+        } else {
+            std::process::Command::new(bin.join(launcher))
+                .arg("x y")
+                .output()
+                .unwrap()
+        };
+        assert!(out.status.success());
+        let out = String::from_utf8(out.stdout).unwrap();
+        let out = out.trim_end();
+        let home = out.strip_prefix("OPENMODELICAHOME=").or(out.strip_suffix(" x y"));
+        home.unwrap().to_owned()
+    }
+
+    #[test]
+    fn writes_launchers() {
+        let root = tempfile::tempdir().unwrap();
+        let home = |name: &str| root.path().join("versions").join(name).to_str().unwrap().to_owned();
+        let exe = if cfg!(windows) { ".exe" } else { "" };
+        let (omc, oms) = (format!("bin/omc{exe}"), format!("bin/OMSimulator{exe}"));
+        let script = &stand_in()[..];
+        let served = Files::default();
+        publish(
+            &served,
+            "latest",
+            &[Item::File(&omc, script, true)],
+            "v2.0.0-dev-1-gabc",
+            "1000",
+        );
+        let index = format!("{}/channels.json", serve(served.clone()));
+        let store = Store::open(root.path()).unwrap();
+        fs::create_dir_all(root.path().join("bin")).unwrap();
+        fs::write(root.path().join("bin").join("mine"), "#!/bin/sh\n# mine\n").unwrap();
+
+        store.update(&index, None, false, 2).unwrap();
+        assert_eq!(launchers(root.path()), ["mine", "omc", "omc-latest"]);
+        assert_eq!(run(root.path(), "omc"), home("latest-v2.0.0-dev-1-gabc"));
+
+        let items = [Item::File(&omc, script, true), Item::File(&oms, script, true)];
+        publish(&served, "1.27", &items, "v1.27.2", "2000");
+        store.update(&index, Some("1.27"), false, 2).unwrap();
+        assert_eq!(
+            launchers(root.path()),
+            [
+                "OMSimulator",
+                "OMSimulator-1.27",
+                "mine",
+                "omc",
+                "omc-1.27",
+                "omc-latest"
+            ]
+        );
+        assert_eq!(run(root.path(), "omc"), home("1.27-v1.27.2"));
+        assert_eq!(run(root.path(), "OMSimulator-1.27"), home("1.27-v1.27.2"));
+        assert_eq!(run(root.path(), "omc-latest"), home("latest-v2.0.0-dev-1-gabc"));
+
+        store.set_default(Some("latest")).unwrap();
+        assert_eq!(
+            launchers(root.path()),
+            ["OMSimulator-1.27", "mine", "omc", "omc-1.27", "omc-latest"]
+        );
+        assert_eq!(run(root.path(), "omc"), home("latest-v2.0.0-dev-1-gabc"));
+
+        store.remove("1.27-v1.27.2").unwrap();
+        assert_eq!(launchers(root.path()), ["mine", "omc", "omc-latest"]);
+    }
+
+    #[test]
+    fn chooses_the_default() {
+        let root = tempfile::tempdir().unwrap();
+        let served = Files::default();
+        let items = [Item::File("bin/x", b"x", false)];
+        let index = format!("{}/channels.json", serve(served.clone()));
+        let store = Store::open(root.path()).unwrap();
+        let update = |channel: &str, version: &str, created: &str| {
+            publish(&served, channel, &items, version, created);
+            store.update(&index, Some(channel), false, 2).unwrap();
+            store.current().unwrap()
+        };
+        // The newest release, whatever was installed last.
+        assert_eq!(
+            update("latest", "v2.0.0-dev-1-gabc", "1000"),
+            "latest-v2.0.0-dev-1-gabc"
+        );
+        assert_eq!(update("1.27", "v1.27.2", "2000"), "1.27-v1.27.2");
+        assert_eq!(update("1.24", "v1.24.5", "3000"), "1.27-v1.27.2");
+        assert_eq!(update("rust-1.28", "v1.28.0-beta.1-3-ge1eef71", "4000"), "1.27-v1.27.2");
+
+        // A channel follows its updates.
+        store.set_default(Some("latest")).unwrap();
+        assert_eq!(store.current().unwrap(), "latest-v2.0.0-dev-1-gabc");
+        assert_eq!(
+            update("latest", "v2.0.0-dev-2-gdef", "5000"),
+            "latest-v2.0.0-dev-2-gdef"
+        );
+
+        store.set_default(Some("1.24-v1.24.5")).unwrap();
+        assert_eq!(update("1.27", "v1.27.3", "6000"), "1.24-v1.24.5");
+        assert!(store.remove("1.24-v1.24.5").is_err());
+        assert!(store.set_default(Some("1.99")).is_err());
+
+        store.set_default(None).unwrap();
+        assert_eq!(store.current().unwrap(), "1.27-v1.27.3");
+        store.remove("1.27-v1.27.3").unwrap();
+        assert_eq!(store.current().unwrap(), "1.27-v1.27.2");
     }
 }

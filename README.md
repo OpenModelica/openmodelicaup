@@ -6,16 +6,30 @@ Keeps OpenModelica installs in sync with the nightly builds on
 ```sh
 openmodelicaup channels           # the channels with a build for this computer
 openmodelicaup update latest      # --cli for the build without GUI clients
+openmodelicaup update 1.27
 openmodelicaup update             # the channel of the current version
 openmodelicaup list
-openmodelicaup default latest-v1.28.0-dev-2214-g86199a88e7
+openmodelicaup default latest     # a channel, or one version from the list
+openmodelicaup default --unset    # back to the newest release
 openmodelicaup remove latest-v1.28.0-dev-2190-g0a1b2c3d4e
 ```
 
 Each build is a directory `versions/<channel>-<version>` below the root (a
-new build of an installed version adds `-<time>`), and `current` links to one
-of them: a junction on Windows, a symbolic link elsewhere. Point
-`OPENMODELICAHOME`, `PATH` and shortcuts at `current`. The root is `%LOCALAPPDATA%\Programs\OpenModelica` on Windows,
+new build of an installed version adds `-<time>`). `current` links to the
+version that `default` chose, or to the newest version of the channel that it
+chose. Without a choice, it links to the newest release (a version of numbers
+only, such as v1.27.2), or to the newest build if no release is installed.
+Installing a version does not make it current. `current` is a junction on
+Windows and a symbolic link elsewhere.
+
+`bin` below the root has a launcher for each program of the versions:
+`omc-1.27` runs the newest version of channel 1.27 that has `omc`, and `omc`
+the current version. Add `bin` to `PATH`: until it is there, `update` and
+`default` print the commands for it. A launcher starts the program by
+its real path; on Windows it also sets `OPENMODELICAHOME`, which the installer
+sets for all programs.
+
+The root is `%LOCALAPPDATA%\Programs\OpenModelica` on Windows,
 `~/Library/Application Support/OpenModelica` on macOS and
 `~/.local/share/OpenModelica` elsewhere.
 
@@ -89,13 +103,26 @@ The client knows one URL, the channel index
 
 ```json
 {
-  "format": 1,
+  "format": 2,
   "channels": {
     "latest": {
-      "x86_64-windows": "windows/latest/OpenModelica-latest-x86_64-windows.zip.manifest.json",
-      "x86_64-windows-cli": "windows/latest/OpenModelica-CLI-latest-x86_64-windows.zip.manifest.json",
-      "x86_64-linux-cli": "linux/latest/OpenModelica-CLI-latest-x86_64-linux.zip.manifest.json",
-      "macos-universal": "mac/binaries/latest/OpenModelica-latest-macos-universal.zip.manifest.json"
+      "x86_64-windows": {
+        "manifest": "windows/openmodelicaup/latest/OpenModelica-latest-x86_64-windows.zip.manifest.json",
+        "sha256": "…",
+        "version": "v2.0.0-dev-97-g4bd561c1ff"
+      },
+      "x86_64-linux-cli": {
+        "manifest": "linux/openmodelicaup/latest/OpenModelica-CLI-latest-x86_64-linux.zip.manifest.json",
+        "sha256": "…",
+        "version": "v2.0.0-dev-97-g4bd561c1ff"
+      }
+    },
+    "1.27": {
+      "x86_64-linux-cli": {
+        "manifest": "linux/openmodelicaup/1.27/OpenModelica-CLI-1.27-x86_64-linux.zip.manifest.json",
+        "sha256": "…",
+        "version": "v1.27.2"
+      }
     }
   }
 }
@@ -103,7 +130,8 @@ The client knows one URL, the channel index
 
 The keys are `<arch>-<os>` as Rust names them (`macos-universal` for a
 build of both architectures), with `-cli` for the build without GUI clients.
-The URLs are relative to the index.
+The manifest URLs are relative to the index. `sha256` is that of the
+manifest: a client that has installed the build does not fetch the manifest.
 
 ### The manifest
 

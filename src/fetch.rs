@@ -22,7 +22,8 @@ const WORKERS: usize = 4;
 const CLOSERS: usize = 8;
 /// Members closer together than this are fetched in one request.
 const GAP: u64 = 256 << 10;
-const MAX_RANGE: u64 = 64 << 20;
+/// The shortest request that a run of members is split into.
+const MIN_RANGE: u64 = 1 << 20;
 
 pub struct Job<'a> {
     pub entry: &'a Entry,
@@ -62,21 +63,36 @@ struct Range<'a> {
     jobs: Vec<&'a Job<'a>>,
 }
 
+/// The requests for the jobs. Members less than GAP apart share a request, and
+/// a request ends once it has a quarter of all the bytes, so that the workers
+/// share a download of the whole zip in WORKERS requests.
 fn ranges<'a>(jobs: &'a [Job<'a>]) -> Result<Vec<Range<'a>>> {
     let mut sorted: Vec<&Job> = jobs.iter().collect();
     sorted.sort_by_key(|j| j.entry.offset);
+    let mut total = 0;
+    for pair in sorted.windows(2) {
+        let (prev, job) = (pair[0], pair[1]);
+        let end = prev.entry.offset + prev.entry.length;
+        if job.entry.offset < end {
+            bail!("{} overlaps another member of the zip", job.entry.path);
+        }
+        let gap = job.entry.offset - end;
+        if gap <= GAP {
+            total += gap;
+        }
+    }
+    total += sorted.iter().map(|j| j.entry.length).sum::<u64>();
+    let limit = total.div_ceil(WORKERS as u64).max(MIN_RANGE);
     let mut out: Vec<Range> = Vec::new();
     for job in sorted {
         let (start, end) = (job.entry.offset, job.entry.offset + job.entry.length);
-        if let Some(r) = out.last_mut() {
-            if start < r.end {
-                bail!("{} overlaps another member of the zip", job.entry.path);
-            }
-            if start - r.end <= GAP && end - r.start <= MAX_RANGE {
-                r.end = end;
-                r.jobs.push(job);
-                continue;
-            }
+        if let Some(r) = out.last_mut()
+            && start - r.end <= GAP
+            && r.end - r.start < limit
+        {
+            r.end = end;
+            r.jobs.push(job);
+            continue;
         }
         out.push(Range {
             start,
@@ -319,11 +335,15 @@ pub fn fetch(agent: &Agent, url: &str, zip_size: u64, jobs: &[Job]) -> Result<()
         }
         if io::stderr().is_terminal() {
             s.spawn(|| {
-                while !finished.load(Relaxed) {
+                let show = || {
                     let mb = |n: u64| n as f64 / 1e6;
                     eprint!("\r{:.1} of {:.1} MB", mb(shared.received.load(Relaxed)), mb(total));
+                };
+                while !finished.load(Relaxed) {
+                    show();
                     std::thread::sleep(Duration::from_millis(200));
                 }
+                show();
                 eprintln!();
             });
         }
@@ -454,35 +474,31 @@ pub mod tests {
             length,
             exec: false,
         };
+        let plan = |entries: &[Entry]| -> Result<Vec<(u64, u64, usize)>> {
+            let jobs: Vec<Job> = (entries.iter())
+                .map(|entry| Job {
+                    entry,
+                    dest: Path::new(""),
+                })
+                .collect();
+            Ok(ranges(&jobs)?.iter().map(|r| (r.start, r.end, r.jobs.len())).collect())
+        };
         let third = 20 + 2 * GAP;
-        let entries = [
-            entry(0, 10),
-            entry(10 + GAP, 5),
-            entry(third, MAX_RANGE),
-            entry(third + MAX_RANGE, 1),
-        ];
-        let jobs: Vec<Job> = entries
-            .iter()
-            .map(|entry| Job {
-                entry,
-                dest: Path::new(""),
-            })
-            .collect();
-        let r: Vec<_> = ranges(&jobs)
-            .unwrap()
-            .iter()
-            .map(|r| (r.start, r.end, r.jobs.len()))
-            .collect();
-        let fourth = third + MAX_RANGE;
-        assert_eq!(r, [(0, 15 + GAP, 2), (third, fourth, 1), (fourth, fourth + 1, 1)]);
-        let overlapping = [entry(0, 10), entry(5, 10)];
-        let jobs: Vec<Job> = overlapping
-            .iter()
-            .map(|entry| Job {
-                entry,
-                dest: Path::new(""),
-            })
-            .collect();
-        assert!(ranges(&jobs).is_err());
+        let r = plan(&[entry(0, 10), entry(10 + GAP, 5), entry(third, 1)]).unwrap();
+        assert_eq!(r, [(0, 15 + GAP, 2), (third, third + 1, 1)]);
+
+        // The whole zip: at most WORKERS requests, whatever the sizes.
+        let mut whole = Vec::new();
+        for (i, n) in [5, 1, 1, 1, 1, 1, 7, 1, 2].into_iter().enumerate() {
+            let offset = whole.last().map_or(0, |e: &Entry| e.offset + e.length);
+            whole.push(entry(offset + i as u64, n * MIN_RANGE));
+        }
+        let r = plan(&whole).unwrap();
+        assert!(r.len() <= WORKERS, "{r:?}");
+        assert_eq!(r.iter().map(|r| r.2).sum::<usize>(), whole.len());
+        let r = plan(&(0..8).map(|i| entry(i * MIN_RANGE, MIN_RANGE)).collect::<Vec<_>>()).unwrap();
+        assert_eq!(r.iter().map(|r| r.2).collect::<Vec<_>>(), [2, 2, 2, 2]);
+
+        assert!(plan(&[entry(0, 10), entry(5, 10)]).is_err());
     }
 }

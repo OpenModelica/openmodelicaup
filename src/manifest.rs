@@ -13,6 +13,8 @@ use sha2::{Digest, Sha256};
 use zip::CompressionMethod;
 
 pub const FORMAT: u32 = 1;
+/// The format of the channel index.
+pub const INDEX_FORMAT: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 pub struct Manifest {
@@ -55,17 +57,26 @@ pub enum Method {
 }
 
 /// Channel, then platform (with `-cli` for the build without GUI), then the
-/// URL of its manifest relative to that of the index.
+/// build.
 #[derive(Deserialize)]
 pub struct Index {
     pub format: u32,
-    pub channels: BTreeMap<String, BTreeMap<String, String>>,
+    pub channels: BTreeMap<String, BTreeMap<String, Build>>,
+}
+
+/// A build in the index: its manifest, relative to the index, and what a
+/// client needs to know whether it has the build without fetching it.
+#[derive(Deserialize)]
+pub struct Build {
+    pub manifest: String,
+    pub sha256: String,
+    pub version: String,
 }
 
 impl Index {
     pub fn parse(bytes: &[u8]) -> Result<Index> {
         let index: Index = serde_json::from_slice(bytes).context("invalid channel index")?;
-        if index.format != FORMAT {
+        if index.format != INDEX_FORMAT {
             bail!(
                 "channel index format {} is not supported; update openmodelicaup",
                 index.format
