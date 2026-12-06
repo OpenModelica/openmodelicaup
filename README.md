@@ -19,7 +19,9 @@ irm https://github.com/OpenModelica/openmodelicaup/releases/latest/download/inst
 The script checks the program against `SHA256SUMS` of the release and then
 runs `openmodelicaup self install`, which finds the root as the other commands
 do. `install.sh` then runs openmodelicaup with the arguments it got, for
-example `sh -s -- update latest`.
+example `sh -s -- update latest`. `openmodelicaup self update` replaces the
+program with the one of the newest release, also on Windows, where it moves
+the running program aside.
 
 ## Using
 
