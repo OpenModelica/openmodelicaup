@@ -3,6 +3,26 @@
 Keeps OpenModelica installs in sync with the nightly builds on
 <https://build.openmodelica.org/omc/builds/>, on Windows, Linux and macOS.
 
+## Installing
+
+These install openmodelicaup in `bin` below the root (see below), next to the
+launchers of OpenModelica, or update it there:
+
+```sh
+curl -fsSL https://github.com/OpenModelica/openmodelicaup/releases/latest/download/install.sh | sh
+```
+
+```powershell
+irm https://github.com/OpenModelica/openmodelicaup/releases/latest/download/install.ps1 | iex
+```
+
+The script checks the program against `SHA256SUMS` of the release and then
+runs `openmodelicaup self install`, which finds the root as the other commands
+do. `install.sh` then runs openmodelicaup with the arguments it got, for
+example `sh -s -- update latest`.
+
+## Using
+
 ```sh
 openmodelicaup channels           # the channels with a build for this computer
 openmodelicaup update latest      # --cli for the build without GUI clients

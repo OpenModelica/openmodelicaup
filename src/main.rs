@@ -41,6 +41,9 @@ commands:
       Delete version NAME.
   channels
       List the channels that have a build for this computer.
+  self install
+      Copy this program to DIR/bin, next to the launchers. install.sh and
+      install.ps1 of the releases use it to install and update it.
   settings [KEY VALUE | KEY --unset]
       Show the settings, or change one in the settings file: root or index.
   manifest ZIP [--zip-url URL] [--build-version VERSION] [-o FILE]
@@ -171,7 +174,7 @@ fn path_hint(root: &Path) {
         return;
     }
     eprintln!(
-        "Add {} to PATH to run omc, omc-<channel> and the other programs:",
+        "Add {} to PATH to run openmodelicaup, omc, omc-<channel> and the other programs:",
         bin.display()
     );
     let home = std::env::var("HOME").unwrap_or_default();
@@ -211,6 +214,22 @@ fn path_commands(bin: &Path, home: &str, shell: &str) -> Vec<String> {
     };
     let export = format!("export PATH=\"{bin}:$PATH\"");
     vec![format!("echo '{export}' >> {profile}"), export]
+}
+
+/// Copies the program `exe` to `root`/bin through a rename, so that the
+/// installed program is never half written.
+fn install_self(exe: &Path, root: &Path) -> Result<PathBuf> {
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).with_context(|| format!("cannot create {}", bin.display()))?;
+    let name = format!("openmodelicaup{}", std::env::consts::EXE_SUFFIX);
+    let dest = bin.join(&name);
+    if dest.exists() && std::fs::canonicalize(exe)? == std::fs::canonicalize(&dest)? {
+        return Ok(dest);
+    }
+    let tmp = bin.join(format!(".{name}.tmp"));
+    std::fs::copy(exe, &tmp).with_context(|| format!("cannot write {}", tmp.display()))?;
+    std::fs::rename(&tmp, &dest).with_context(|| format!("cannot replace {}", dest.display()))?;
+    Ok(dest)
 }
 
 /// The store at root, which only update creates.
@@ -292,6 +311,12 @@ fn run() -> Result<()> {
         }
         (["remove", name], false) => installed(&o.root(&s)?.value)?.remove(name)?,
         (["channels"], false) => channels(&o.index(&s)?.value)?,
+        (["self", "install"], false) => {
+            let root = o.root(&s)?.value;
+            let exe = std::env::current_exe().context("cannot find this program")?;
+            eprintln!("installed {}", install_self(&exe, &root)?.display());
+            path_hint(&root);
+        }
         _ => bail!("{USAGE}"),
     }
     Ok(())
@@ -309,8 +334,23 @@ fn main() -> ExitCode {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::path_commands;
+    use super::{install_self, path_commands};
     use std::path::Path;
+
+    #[test]
+    fn installs_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exe, root) = (dir.path().join("download"), dir.path().join("root"));
+        std::fs::write(&exe, "new").unwrap();
+        let dest = install_self(&exe, &root).unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
+        std::fs::write(&exe, "newer").unwrap();
+        assert_eq!(install_self(&exe, &root).unwrap(), dest);
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "newer");
+        // Run from DIR/bin, it is installed already.
+        assert_eq!(install_self(&dest, &root).unwrap(), dest);
+        assert_eq!(std::fs::read_dir(root.join("bin")).unwrap().count(), 1);
+    }
 
     #[test]
     fn says_how_to_set_the_path() {
