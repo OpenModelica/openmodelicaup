@@ -46,7 +46,7 @@ commands:
       after updates. --unset goes back to the newest release (a version of
       numbers only, as v1.27.2), or the newest build if there is none.
   remove NAME
-      Delete version NAME.
+      Delete version NAME, or all versions of channel NAME.
   channels
       List the channels that have a build for this computer. A build that
       needs newer glibc or libstdc++ versions than this computer has says

@@ -530,24 +530,43 @@ impl Store {
         self.launchers()
     }
 
+    /// Deletes version `name`, or all versions of channel `name`.
     pub fn remove(&self, name: &str) -> Result<()> {
         let installed = self.installed()?;
-        if !installed.iter().any(|(n, _)| n == name) {
-            bail!("{name} is not installed; see openmodelicaup list");
+        let names: Vec<String> = match installed.iter().find(|(n, _)| n == name) {
+            Some((n, _)) => vec![n.clone()],
+            None => (installed.iter())
+                .filter(|(_, s)| s.channel == name)
+                .map(|(n, _)| n.clone())
+                .collect(),
+        };
+        if names.is_empty() {
+            bail!("no installed version or channel is {name}; see openmodelicaup list");
         }
-        if self.chosen().as_deref() == Some(name) {
-            bail!("{name} is the default; choose another with openmodelicaup default");
+        let rest: Vec<(String, State)> = installed.into_iter().filter(|(n, _)| !names.contains(n)).collect();
+        if let Some(chosen) = self.chosen()
+            && !rest.iter().any(|(n, s)| *n == chosen || s.channel == chosen)
+        {
+            bail!("{chosen} is the default; choose another with openmodelicaup default");
         }
-        if self.current().as_deref() == Some(name) {
-            let rest: Vec<(String, State)> = installed.into_iter().filter(|(n, _)| n != name).collect();
+        if self.current().is_some_and(|c| names.contains(&c)) {
             match self.wanted(&rest) {
                 Some(other) => self.set_current(&other)?,
                 None => sys::remove_link(&self.root.join("current"))?,
             }
         }
-        if !self.delete(name) {
+        let mut running = Vec::new();
+        for n in &names {
+            if self.delete(n) {
+                eprintln!("removed {n}");
+            } else {
+                running.push(n.as_str());
+            }
+        }
+        if !running.is_empty() {
             self.select_current()?;
-            bail!("cannot remove {name}: a program from it runs");
+            self.launchers()?;
+            bail!("cannot remove {}: a program from it runs", running.join(", "));
         }
         self.launchers()
     }
@@ -1026,5 +1045,15 @@ mod tests {
         assert_eq!(store.current().unwrap(), "1.27-v1.27.3");
         store.remove("1.27-v1.27.3").unwrap();
         assert_eq!(store.current().unwrap(), "1.27-v1.27.2");
+
+        // A channel: all its versions, but not the channel of the default.
+        store.set_default(Some("latest")).unwrap();
+        assert!(store.remove("latest").is_err());
+        store.set_default(None).unwrap();
+        store.remove("1.27").unwrap();
+        assert_eq!(store.current().unwrap(), "1.24-v1.24.5");
+        let names: Vec<String> = store.installed().unwrap().into_iter().map(|(n, _)| n).collect();
+        assert!(!names.iter().any(|n| n.starts_with("1.27-")), "{names:?}");
+        assert!(store.remove("1.27").is_err());
     }
 }
