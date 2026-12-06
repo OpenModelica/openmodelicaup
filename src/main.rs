@@ -28,7 +28,8 @@ NAME the current version.
 commands:
   update [CHANNEL [--cli]] [--keep N]
       Install the newest build of CHANNEL, e.g. latest or 1.27. --cli
-      selects the build without the GUI clients. Without CHANNEL, update
+      selects the build without the GUI clients, which is also used when
+      the channel has no other for this computer. Without CHANNEL, update
       the channel of the current version (latest if none). Delete the older
       versions of the channel but the N newest (default 3).
   list

@@ -101,17 +101,32 @@ fn link_one(candidates: &[(PathBuf, u64)], size: u64, dest: &Path) -> bool {
 }
 
 /// The build of `channel` for this machine, and the URL of its manifest.
-pub fn find_build<'a>(index_url: &str, index: &'a Index, channel: &str, cli: bool) -> Result<(String, &'a Build)> {
+/// The manifest URL of the build of `channel` for this computer, and whether
+/// it is the build without the GUI clients. That one also stands in for a
+/// build with them that the channel does not have.
+pub fn find_build<'a>(
+    index_url: &str,
+    index: &'a Index,
+    channel: &str,
+    cli: bool,
+) -> Result<(String, &'a Build, bool)> {
     let builds = index
         .channels
         .get(channel)
         .with_context(|| format!("there is no channel {channel}"))?;
     let platforms = crate::platforms();
-    let wanted = platforms
-        .iter()
-        .map(|p| if cli { format!("{p}-cli") } else { p.clone() });
-    if let Some(build) = wanted.into_iter().find_map(|key| builds.get(&key)) {
-        return Ok((join_url(index_url, &build.manifest), build));
+    let find = |cli: bool| {
+        let mut keys = platforms
+            .iter()
+            .map(|p| if cli { format!("{p}-cli") } else { p.clone() });
+        keys.find_map(|key| builds.get(&key))
+    };
+    if let Some(build) = find(cli) {
+        return Ok((join_url(index_url, &build.manifest), build, cli));
+    }
+    if !cli && let Some(build) = find(true) {
+        eprintln!("channel {channel} has only the command-line tools for this computer");
+        return Ok((join_url(index_url, &build.manifest), build, true));
     }
     let others: Vec<&str> = builds.keys().map(String::as_str).collect();
     bail!(
@@ -272,7 +287,7 @@ impl Store {
         }
         let agent = fetch::agent();
         let index = Index::parse(&fetch::get(&agent, index_url)?)?;
-        let (manifest_url, build) = find_build(index_url, &index, channel, cli)?;
+        let (manifest_url, build, cli) = find_build(index_url, &index, channel, cli)?;
         // The index names the manifest of the build, so an installed build
         // needs no download.
         let updated = match installed.iter().find(|(_, s)| s.manifest_sha256 == build.sha256) {
@@ -702,6 +717,32 @@ mod tests {
         assert!(store.update(&index, Some("../x"), false, 2).is_err());
         let error = store.update(&index, Some("latest"), true, 2).err().unwrap().to_string();
         assert!(error.contains("has no build for"), "{error}");
+    }
+
+    #[test]
+    fn falls_back_to_the_cli_build() {
+        let root = tempfile::tempdir().unwrap();
+        let served = Files::default();
+        publish(
+            &served,
+            "1.27",
+            &[Item::File("bin/omc", b"omc", true)],
+            "v1.27.2",
+            "1000",
+        );
+        let platform = crate::platforms().pop().unwrap();
+        {
+            let mut files = served.lock().unwrap();
+            let index = String::from_utf8(files["channels.json"].clone()).unwrap();
+            let index = index.replace(&format!("\"{platform}\":"), &format!("\"{platform}-cli\":"));
+            files.insert("channels.json".into(), index.into_bytes());
+        }
+        let index = format!("{}/channels.json", serve(served.clone()));
+        let store = Store::open(root.path()).unwrap();
+        let u = store.update(&index, Some("1.27"), false, 2).unwrap();
+        assert_eq!(u.name, "1.27-cli-v1.27.2");
+        let u = store.update(&index, None, false, 2).unwrap();
+        assert_eq!((u.name.as_str(), u.fetched), ("1.27-cli-v1.27.2", 0));
     }
 
     #[cfg(unix)]
