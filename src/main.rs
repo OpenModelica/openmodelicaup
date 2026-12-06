@@ -74,10 +74,10 @@ fn channels(index_url: &str) -> Result<()> {
     let index = Index::parse(&fetch::get(&fetch::agent(), index_url)?)?;
     let platforms = platforms();
     for (channel, builds) in &index.channels {
-        let mine: Vec<&str> = builds
-            .keys()
-            .filter(|k| platforms.iter().any(|p| k.strip_suffix("-cli").unwrap_or(k) == p))
-            .map(String::as_str)
+        let mine: Vec<String> = builds
+            .iter()
+            .filter(|(k, _)| platforms.iter().any(|p| k.strip_suffix("-cli").unwrap_or(k) == p))
+            .map(|(k, b)| format!("{k} {}", b.version))
             .collect();
         if !mine.is_empty() {
             println!("{channel}: {}", mine.join(", "));

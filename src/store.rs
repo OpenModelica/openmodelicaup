@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::fetch::{self, Job};
-use crate::manifest::{Index, Manifest, join_url};
+use crate::manifest::{Build, Index, Manifest, join_url};
 use crate::sys;
 
 #[derive(Serialize, Deserialize)]
@@ -100,8 +100,8 @@ fn link_one(candidates: &[(PathBuf, u64)], size: u64, dest: &Path) -> bool {
     })
 }
 
-/// The manifest URL of the build of `channel` for this machine.
-pub fn find_build(index_url: &str, index: &Index, channel: &str, cli: bool) -> Result<String> {
+/// The build of `channel` for this machine, and the URL of its manifest.
+pub fn find_build<'a>(index_url: &str, index: &'a Index, channel: &str, cli: bool) -> Result<(String, &'a Build)> {
     let builds = index
         .channels
         .get(channel)
@@ -110,8 +110,8 @@ pub fn find_build(index_url: &str, index: &Index, channel: &str, cli: bool) -> R
     let wanted = platforms
         .iter()
         .map(|p| if cli { format!("{p}-cli") } else { p.clone() });
-    if let Some(url) = wanted.into_iter().find_map(|key| builds.get(&key)) {
-        return Ok(join_url(index_url, url));
+    if let Some(build) = wanted.into_iter().find_map(|key| builds.get(&key)) {
+        return Ok((join_url(index_url, &build.manifest), build));
     }
     let others: Vec<&str> = builds.keys().map(String::as_str).collect();
     bail!(
@@ -272,8 +272,34 @@ impl Store {
         }
         let agent = fetch::agent();
         let index = Index::parse(&fetch::get(&agent, index_url)?)?;
-        let manifest_url = find_build(index_url, &index, channel, cli)?;
-        let bytes = fetch::get(&agent, &manifest_url)?;
+        let (manifest_url, build) = find_build(index_url, &index, channel, cli)?;
+        // The index names the manifest of the build, so an installed build
+        // needs no download.
+        let updated = match installed.iter().find(|(_, s)| s.manifest_sha256 == build.sha256) {
+            Some((name, _)) => Updated {
+                name: name.clone(),
+                linked: 0,
+                fetched: 0,
+            },
+            None => self.fetch_build(&agent, &manifest_url, channel, cli, &installed)?,
+        };
+        self.select_current()?;
+        self.prune(channel, cli, keep)?;
+        self.launchers()?;
+        Ok(updated)
+    }
+
+    /// Installs the build whose manifest is at `manifest_url`, unless it is
+    /// installed: the index may be older than the manifest.
+    fn fetch_build(
+        &self,
+        agent: &ureq::Agent,
+        manifest_url: &str,
+        channel: &str,
+        cli: bool,
+        installed: &[(String, State)],
+    ) -> Result<Updated> {
+        let bytes = fetch::get(agent, manifest_url)?;
         let manifest_sha256 = fetch::hex(&Sha256::digest(&bytes));
         let manifest = Manifest::parse(&bytes)?;
         // A new build of an installed version goes beside it, so that its files
@@ -295,9 +321,9 @@ impl Store {
             if taken(name) && !self.delete(name) {
                 bail!("cannot replace {name}: a program from it runs");
             }
-            let zip = join_url(&manifest_url, &manifest.zip);
+            let zip = join_url(manifest_url, &manifest.zip);
             let files = self
-                .install(&agent, &zip, &manifest, &installed, &mut updated)
+                .install(agent, &zip, &manifest, installed, &mut updated)
                 .inspect_err(|_| {
                     self.discard(&updated.name);
                 })?;
@@ -313,9 +339,6 @@ impl Store {
             let tmp = path.with_extension("json.tmp");
             fs::write(&tmp, serde_json::to_vec(&state)?).and_then(|()| fs::rename(&tmp, &path))?;
         }
-        self.select_current()?;
-        self.prune(channel, cli, keep)?;
-        self.launchers()?;
         Ok(updated)
     }
 
@@ -586,11 +609,20 @@ mod tests {
             serde_json::to_vec(&manifest).unwrap(),
         );
         let platform = crate::platforms().pop().unwrap();
-        let channels: Vec<String> = (files.keys())
-            .filter_map(|k| k.strip_suffix(".manifest.json"))
-            .map(|c| format!(r#""{c}":{{"{platform}":"builds/{c}/{c}.manifest.json"}}"#))
+        let channels: Vec<String> = (files.iter())
+            .filter_map(|(k, bytes)| Some((k.strip_suffix(".manifest.json")?, bytes)))
+            .map(|(c, bytes)| {
+                let (sha256, version) = (
+                    fetch::hex(&Sha256::digest(bytes)),
+                    Manifest::parse(bytes).unwrap().version,
+                );
+                let build = format!(
+                    r#"{{"manifest":"builds/{c}/{c}.manifest.json","sha256":"{sha256}","version":"{version}"}}"#
+                );
+                format!(r#""{c}":{{"{platform}":{build}}}"#)
+            })
             .collect();
-        let index = format!(r#"{{"format":1,"channels":{{{}}}}}"#, channels.join(","));
+        let index = format!(r#"{{"format":2,"channels":{{{}}}}}"#, channels.join(","));
         files.insert("channels.json".into(), index.into_bytes());
     }
 
@@ -649,6 +681,11 @@ mod tests {
 
         let u = store.update(&index, None, false, 2).unwrap();
         assert_eq!((u.name.as_str(), u.linked, u.fetched), ("latest-v2", 0, 0));
+        // The index names the installed build: the manifest is not needed.
+        let manifest = served.lock().unwrap().remove("latest.manifest.json").unwrap();
+        let u = store.update(&index, None, false, 2).unwrap();
+        assert_eq!((u.name.as_str(), u.linked, u.fetched), ("latest-v2", 0, 0));
+        served.lock().unwrap().insert("latest.manifest.json".into(), manifest);
 
         // A new build of the same version.
         fs::write(root.path().join("current").join("include").join("x.h"), "changed").unwrap();

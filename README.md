@@ -103,13 +103,26 @@ The client knows one URL, the channel index
 
 ```json
 {
-  "format": 1,
+  "format": 2,
   "channels": {
     "latest": {
-      "x86_64-windows": "windows/latest/OpenModelica-latest-x86_64-windows.zip.manifest.json",
-      "x86_64-windows-cli": "windows/latest/OpenModelica-CLI-latest-x86_64-windows.zip.manifest.json",
-      "x86_64-linux-cli": "linux/latest/OpenModelica-CLI-latest-x86_64-linux.zip.manifest.json",
-      "macos-universal": "mac/binaries/latest/OpenModelica-latest-macos-universal.zip.manifest.json"
+      "x86_64-windows": {
+        "manifest": "windows/openmodelicaup/latest/OpenModelica-latest-x86_64-windows.zip.manifest.json",
+        "sha256": "…",
+        "version": "v2.0.0-dev-97-g4bd561c1ff"
+      },
+      "x86_64-linux-cli": {
+        "manifest": "linux/openmodelicaup/latest/OpenModelica-CLI-latest-x86_64-linux.zip.manifest.json",
+        "sha256": "…",
+        "version": "v2.0.0-dev-97-g4bd561c1ff"
+      }
+    },
+    "1.27": {
+      "x86_64-linux-cli": {
+        "manifest": "linux/openmodelicaup/1.27/OpenModelica-CLI-1.27-x86_64-linux.zip.manifest.json",
+        "sha256": "…",
+        "version": "v1.27.2"
+      }
     }
   }
 }
@@ -117,7 +130,8 @@ The client knows one URL, the channel index
 
 The keys are `<arch>-<os>` as Rust names them (`macos-universal` for a
 build of both architectures), with `-cli` for the build without GUI clients.
-The URLs are relative to the index.
+The manifest URLs are relative to the index. `sha256` is that of the
+manifest: a client that has installed the build does not fetch the manifest.
 
 ### The manifest
 
