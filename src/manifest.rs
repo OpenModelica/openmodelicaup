@@ -82,6 +82,17 @@ pub struct Build {
     pub requires: BTreeMap<String, Versions>,
 }
 
+impl Build {
+    /// The glibc and libstdc++ versions of `requires` for this computer that
+    /// `system` does not have; none when `system` is not known.
+    pub fn unmet<'a>(&'a self, system: &Versions) -> Vec<(&'a str, &'a str)> {
+        match self.requires.get(std::env::consts::ARCH) {
+            Some(needed) if !system.is_empty() => elf::unmet(needed, system),
+            _ => Vec::new(),
+        }
+    }
+}
+
 impl Index {
     pub fn parse(bytes: &[u8]) -> Result<Index> {
         let index: Index = serde_json::from_slice(bytes).context("invalid channel index")?;

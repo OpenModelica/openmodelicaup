@@ -135,10 +135,7 @@ pub fn find_build<'a>(
             .map(|p| if cli { format!("{p}-cli") } else { p.clone() });
         keys.find_map(|key| builds.get(&key))
     };
-    let missing = |build: &Build| match build.requires.get(std::env::consts::ARCH) {
-        Some(needed) if !system.is_empty() => elf::missing(needed, system).join(", "),
-        _ => String::new(),
-    };
+    let missing = |build: &Build| elf::describe(&build.unmet(system), system);
     let found = |build: &'a Build, cli| Ok((join_url(index_url, &build.manifest), build, cli));
     if !cli && let Some(build) = find(false) {
         let needs = missing(build);
