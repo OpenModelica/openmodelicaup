@@ -30,6 +30,15 @@ pub fn replace_link(link: &Path, target: &Path) -> io::Result<()> {
     })
 }
 
+/// Deletes the link that replace_link made.
+pub fn remove_link(link: &Path) -> io::Result<()> {
+    if cfg!(windows) {
+        fs::remove_dir(link)
+    } else {
+        fs::remove_file(link)
+    }
+}
+
 /// Makes the empty directory `link` a junction to the absolute `target`.
 #[cfg(windows)]
 fn junction(link: &Path, target: &Path) -> io::Result<()> {
@@ -185,6 +194,65 @@ pub fn symlink(_target: &str, _link: &Path) -> io::Result<()> {
         io::ErrorKind::Unsupported,
         "symbolic links are not supported on Windows",
     ))
+}
+
+/// The line that marks a launcher, so that only launchers get replaced.
+pub const LAUNCHER: &str = "openmodelicaup launcher";
+
+/// The name of the program at `path` if it gets a launcher: an executable file
+/// on Unix, an .exe on Windows.
+#[cfg(unix)]
+pub fn program(path: &Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let md = fs::metadata(path).ok()?;
+    (md.is_file() && md.permissions().mode() & 0o111 != 0).then_some(path.file_name()?.to_str()?.to_owned())
+}
+
+#[cfg(windows)]
+pub fn program(path: &Path) -> Option<String> {
+    let exe = path.extension()?.eq_ignore_ascii_case("exe") && path.is_file();
+    exe.then_some(path.file_stem()?.to_str()?.to_owned())
+}
+
+/// The file name and text of the launcher `name`, which runs `program` of
+/// the tree `home` by its real path. Scripts rather than links: a program
+/// that finds its home from the path it was started as gets its own.
+#[cfg(unix)]
+pub fn launcher(name: &str, _home: &Path, program: &Path) -> Option<(String, String)> {
+    let program = program.to_str()?.replace('\'', r"'\''");
+    Some((
+        name.to_owned(),
+        format!("#!/bin/sh\n# {LAUNCHER}\nexec '{program}' \"$@\"\n"),
+    ))
+}
+
+/// On Windows, the launcher also sets OPENMODELICAHOME: the installer sets it
+/// for all programs, and the C omc of the releases reads it before its path.
+#[cfg(windows)]
+pub fn launcher(name: &str, home: &Path, program: &Path) -> Option<(String, String)> {
+    let quote = |p: &Path| Some(p.to_str()?.replace('%', "%%"));
+    let text = format!(
+        "@echo off\r\nrem {LAUNCHER}\r\nsetlocal\r\nset \"OPENMODELICAHOME={}\"\r\n\"{}\" %*\r\n",
+        quote(home)?,
+        quote(program)?
+    );
+    Some((format!("{name}.cmd"), text))
+}
+
+/// Writes the launcher `path` through a rename, so that a launcher never runs
+/// half written.
+pub fn write_launcher(path: &Path, text: &str) -> io::Result<()> {
+    let tmp = path.with_file_name(format!(
+        ".{}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    fs::write(&tmp, text)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+    }
+    fs::rename(&tmp, path)
 }
 
 #[cfg(test)]

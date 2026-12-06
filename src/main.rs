@@ -19,19 +19,24 @@ const USAGE: &str = "\
 usage: openmodelicaup [--root DIR] [--index URL] COMMAND
 
 Installs OpenModelica builds side by side below DIR and keeps the link
-DIR/current to one of them. A new build writes only the files that differ
-from the installed builds.
+DIR/current to one of them: the one that default chose, else the newest
+release. A new build writes only the files that differ from the installed
+builds. DIR/bin has a launcher for each program: NAME-CHANNEL, e.g.
+omc-latest, runs the newest version of CHANNEL that has the program, and
+NAME the current version.
 
 commands:
   update [CHANNEL [--cli]] [--keep N]
-      Install the newest build of CHANNEL, e.g. latest, and make it current.
-      --cli selects the build without the GUI clients. Without CHANNEL, update
+      Install the newest build of CHANNEL, e.g. latest or 1.27. --cli
+      selects the build without the GUI clients. Without CHANNEL, update
       the channel of the current version (latest if none). Delete the older
       versions of the channel but the N newest (default 3).
   list
       List the installed versions; * marks the current one.
-  default NAME
-      Make version NAME current.
+  default NAME | default --unset
+      Make version NAME current, or the newest version of channel NAME, also
+      after updates. --unset goes back to the newest release (a version of
+      numbers only, as v1.27.2), or the newest build if there is none.
   remove NAME
       Delete version NAME.
   channels
@@ -154,6 +159,60 @@ impl Options {
     }
 }
 
+/// Says how to run the launchers, if their directory is not on the PATH.
+fn path_hint(root: &Path) {
+    let bin = root.join("bin");
+    let Ok(real) = std::fs::canonicalize(&bin) else {
+        return;
+    };
+    let on_path = std::env::var_os("PATH")
+        .is_some_and(|p| std::env::split_paths(&p).any(|d| std::fs::canonicalize(d).is_ok_and(|d| d == real)));
+    if on_path {
+        return;
+    }
+    println!(
+        "Add {} to PATH to run omc, omc-<channel> and the other programs:",
+        bin.display()
+    );
+    let home = std::env::var("HOME").unwrap_or_default();
+    let shell = std::env::var("SHELL").unwrap_or_default();
+    for command in path_commands(&bin, &home, &shell) {
+        println!("  {command}");
+    }
+}
+
+/// The commands that put `bin` on the PATH, for good and in this shell.
+#[cfg(windows)]
+fn path_commands(bin: &Path, _home: &str, _shell: &str) -> Vec<String> {
+    let bin = bin.display().to_string().replace('\'', "''");
+    vec![
+        format!(
+            "[Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ';{bin}', 'User')"
+        ),
+        format!("$env:Path += ';{bin}'"),
+    ]
+}
+
+#[cfg(unix)]
+fn path_commands(bin: &Path, home: &str, shell: &str) -> Vec<String> {
+    let Some(bin) = bin.to_str().filter(|b| !b.contains(['\'', '"', '$', '`', '\\'])) else {
+        return Vec::new();
+    };
+    let bin = match bin.strip_prefix(home) {
+        Some(rest) if !home.is_empty() && rest.starts_with('/') => format!("$HOME{rest}"),
+        _ => bin.to_owned(),
+    };
+    let profile = match Path::new(shell).file_name().and_then(|n| n.to_str()) {
+        Some("fish") => return vec![format!("fish_add_path \"{bin}\"")],
+        Some("bash") if cfg!(target_os = "macos") => "~/.bash_profile",
+        Some("bash") => "~/.bashrc",
+        Some("zsh") => "~/.zshrc",
+        _ => "~/.profile",
+    };
+    let export = format!("export PATH=\"{bin}:$PATH\"");
+    vec![format!("echo '{export}' >> {profile}"), export]
+}
+
 /// The store at root, which only update creates.
 fn installed(root: &Path) -> Result<Store> {
     if !root.join("versions").is_dir() {
@@ -213,14 +272,24 @@ fn run() -> Result<()> {
         }
         (["update", ..], false) if words.len() <= 2 => {
             let root = o.root(&s)?.value;
-            let u = Store::open(&root)?.update(&o.index(&s)?.value, words.get(1).copied(), cli, keep)?;
+            let store = Store::open(&root)?;
+            let u = store.update(&o.index(&s)?.value, words.get(1).copied(), cli, keep)?;
             if u.linked + u.fetched == 0 {
                 println!("{} is up to date", u.name);
             }
-            println!("{} is current: {}", u.name, root.join("current").display());
+            let current = store.current().unwrap_or_default();
+            println!("{current} is current: {}", root.join("current").display());
+            path_hint(&root);
         }
         (["list"], false) => installed(&o.root(&s)?.value)?.list()?,
-        (["default", name], false) => installed(&o.root(&s)?.value)?.set_default(name)?,
+        (["default", _], false) | (["default"], true) => {
+            let root = o.root(&s)?.value;
+            let store = installed(&root)?;
+            store.set_default(if unset { None } else { words.get(1).copied() })?;
+            let current = store.current().unwrap_or_default();
+            println!("{current} is current: {}", root.join("current").display());
+            path_hint(&root);
+        }
         (["remove", name], false) => installed(&o.root(&s)?.value)?.remove(name)?,
         (["channels"], false) => channels(&o.index(&s)?.value)?,
         _ => bail!("{USAGE}"),
@@ -235,5 +304,33 @@ fn main() -> ExitCode {
             eprintln!("openmodelicaup: {e:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::path_commands;
+    use std::path::Path;
+
+    #[test]
+    fn says_how_to_set_the_path() {
+        let bin = Path::new("/home/u/.local/share/OpenModelica/bin");
+        let export = r#"export PATH="$HOME/.local/share/OpenModelica/bin:$PATH""#;
+        let profile = if cfg!(target_os = "macos") {
+            "~/.bash_profile"
+        } else {
+            "~/.bashrc"
+        };
+        assert_eq!(
+            path_commands(bin, "/home/u", "/bin/bash"),
+            [format!("echo '{export}' >> {profile}"), export.to_owned()]
+        );
+        assert_eq!(
+            path_commands(bin, "/home/u", "/usr/bin/fish"),
+            [r#"fish_add_path "$HOME/.local/share/OpenModelica/bin""#]
+        );
+        let commands = path_commands(Path::new("/opt/om/bin"), "/home/u", "/bin/ksh");
+        assert_eq!(commands[0], r#"echo 'export PATH="/opt/om/bin:$PATH"' >> ~/.profile"#);
+        assert!(path_commands(Path::new("/opt/o'm/bin"), "/home/u", "/bin/sh").is_empty());
     }
 }
