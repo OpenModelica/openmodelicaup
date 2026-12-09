@@ -69,11 +69,48 @@ pub struct Store {
     _lock: File,
 }
 
-/// The numbers of a release version such as v1.27.2; None for a build
-/// between releases (v1.28.0-dev-2214-g86199a88e7, v1.28.0-beta.1).
-fn release(version: &str) -> Option<Vec<u64>> {
-    let v = version.strip_prefix('v').unwrap_or(version);
-    v.split('.').map(|n| n.parse().ok()).collect()
+/// A version as `git describe` gives it, in the order of SemVer and then of the
+/// commits since the tag: v2.0.0-dev-99-gabc < v2.0.0-dev-115-gdef,
+/// v1.27.0-dev.beta.3 < v1.27.0 < v1.27.0-2-gabc.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Version {
+    core: Vec<u64>,
+    release: bool,
+    pre: Vec<Ident>,
+    commits: u64,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Ident {
+    Number(u64),
+    Text(String),
+}
+
+impl Version {
+    fn parse(version: &str) -> Option<Version> {
+        let v = version.strip_prefix('v').unwrap_or(version);
+        let (tag, commits) = match v.rsplit_once("-g") {
+            Some((rest, hash)) if !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                let (tag, n) = rest.rsplit_once('-')?;
+                (tag, n.parse().ok()?)
+            }
+            _ => (v, 0),
+        };
+        let (core, pre) = tag.split_once('-').map_or((tag, None), |(c, p)| (c, Some(p)));
+        let core = core.split('.').map(|n| n.parse().ok()).collect::<Option<_>>()?;
+        let ident = |i: &str| i.parse().map_or_else(|_| Ident::Text(i.to_owned()), Ident::Number);
+        Some(Version {
+            core,
+            release: pre.is_none(),
+            pre: pre.map_or(Vec::new(), |p| p.split('.').map(ident).collect()),
+            commits,
+        })
+    }
+
+    /// Not a build between releases (v1.28.0-dev-2214-g86199a88e7, v1.28.0-beta.1).
+    fn is_release(&self) -> bool {
+        self.release && self.commits == 0
+    }
 }
 
 /// The version of `name`; older states have it only in the name.
@@ -216,7 +253,7 @@ impl Store {
                 Err(e) => eprintln!("warning: ignoring {}: {e}", path.display()),
             }
         }
-        out.sort_by(|a, b| a.1.created.cmp(&b.1.created).then_with(|| a.0.cmp(&b.0)));
+        out.sort_by_cached_key(|(n, s)| (Version::parse(&version_of(n, s)), s.created.clone(), n.clone()));
         Ok(out)
     }
 
@@ -245,11 +282,9 @@ impl Store {
         {
             return Some(name.clone());
         }
-        let releases = installed
-            .iter()
-            .filter_map(|(n, s)| Some((release(&version_of(n, s))?, n)));
-        let newest = releases.max_by(|a, b| a.0.cmp(&b.0)).map(|(_, n)| n);
-        newest.or(installed.last().map(|(n, _)| n)).cloned()
+        let release = |(n, s): &&(String, State)| Version::parse(&version_of(n, s)).is_some_and(|v| v.is_release());
+        let newest = installed.iter().rev().find(release).or(installed.last());
+        newest.map(|(n, _)| n.clone())
     }
 
     /// Points `current` at the version that should be current.
@@ -1008,6 +1043,30 @@ mod tests {
     }
 
     #[test]
+    fn orders_versions() {
+        let order = [
+            "v1.26.9",
+            "v1.27.0-dev",
+            "v1.27.0-dev.beta.1",
+            "v1.27.0-dev.beta.3",
+            "v1.27.0",
+            "v1.27.0-2-gabc",
+            "v1.28.0-dev-2214-g86199a88e7",
+            "v1.28.0-dev.beta.1-16-g09ba9553f1",
+            "v2.0.0-dev-99-g2696ee5c4a",
+            "v2.0.0-dev-115-g75134f7cf8",
+        ];
+        let versions: Vec<Version> = order.iter().map(|v| Version::parse(v).unwrap()).collect();
+        for (i, w) in versions.windows(2).enumerate() {
+            assert!(w[0] < w[1], "{} < {}", order[i], order[i + 1]);
+        }
+        assert!(Version::parse("v1.27.2").unwrap().is_release());
+        assert!(!Version::parse("v1.28.0-beta.1").unwrap().is_release());
+        assert!(!Version::parse("v1.27.0-2-gabc").unwrap().is_release());
+        assert!(Version::parse("20261205T035353Z").is_none());
+    }
+
+    #[test]
     fn chooses_the_default() {
         let root = tempfile::tempdir().unwrap();
         let served = Files::default();
@@ -1034,6 +1093,10 @@ mod tests {
         assert_eq!(
             update("latest", "v2.0.0-dev-2-gdef", "5000"),
             "latest-v2.0.0-dev-2-gdef"
+        );
+        assert_eq!(
+            update("latest", "v2.0.0-dev-10-g123", "5000"),
+            "latest-v2.0.0-dev-10-g123"
         );
 
         store.set_default(Some("1.24-v1.24.5")).unwrap();

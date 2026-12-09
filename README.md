@@ -45,6 +45,11 @@ only, such as v1.27.2), or to the newest build if no release is installed.
 Installing a version does not make it current. `current` is a junction on
 Windows and a symbolic link elsewhere.
 
+Newest is by version: in the order of SemVer, then of the commits after the
+tag (`git describe`), so v2.0.0-dev-99-g2696ee5c4a comes before
+v2.0.0-dev-115-g75134f7cf8 and v1.27.0-dev.beta.3 before v1.27.0. Only
+builds of the same version go by the `created` time of their manifest.
+
 `bin` below the root has a launcher for each program of the versions:
 `omc-1.27` runs the newest version of channel 1.27 that has `omc`, and `omc`
 the current version. Add `bin` to `PATH`: until it is there, `update` and
