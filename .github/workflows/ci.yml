@@ -20,15 +20,16 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
 
-  # Static on Linux, so that it runs on any distribution.
+  # On Linux against glibc 2.17, older than any distribution that the builds
+  # of OpenModelica run on, and not static: gui loads GTK.
   build:
     name: build (${{ matrix.file }})
     needs: test
     strategy:
       matrix:
         include:
-          - {os: ubuntu-latest, target: x86_64-unknown-linux-musl, file: openmodelicaup-x86_64-linux}
-          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, file: openmodelicaup-aarch64-linux}
+          - {os: ubuntu-latest, target: x86_64-unknown-linux-gnu, file: openmodelicaup-x86_64-linux}
+          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, file: openmodelicaup-aarch64-linux}
           - {os: windows-latest, target: x86_64-pc-windows-msvc, file: openmodelicaup-x86_64-windows.exe}
           - {os: macos-latest, target: universal, file: openmodelicaup-macos-universal}
     runs-on: ${{ matrix.os }}
@@ -37,10 +38,9 @@ jobs:
       - run: rustup update stable && rustup default stable
       - if: runner.os == 'Linux'
         run: |
-          sudo apt-get update && sudo apt-get install -y musl-tools
-          rustup target add ${{ matrix.target }}
-          export CC_$(echo ${{ matrix.target }} | tr - _)=musl-gcc
-          cargo build --release --locked --target ${{ matrix.target }}
+          pip install --user --break-system-packages ziglang==0.16.0
+          cargo install --locked cargo-zigbuild@0.23.3
+          cargo zigbuild --release --locked --target ${{ matrix.target }}.2.17
           cp target/${{ matrix.target }}/release/openmodelicaup ${{ matrix.file }}
       - if: runner.os == 'Windows'
         run: |

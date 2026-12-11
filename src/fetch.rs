@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{self, BufWriter, IsTerminal, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -16,6 +16,7 @@ use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig};
 
 use crate::manifest::{Entry, Method};
+use crate::report::Report;
 
 const WORKERS: usize = 4;
 /// Windows Defender scans a new file while it is closed, which blocks the thread that closes it.
@@ -306,7 +307,7 @@ fn worker(shared: &Shared, closer: Sender<File>) {
 }
 
 /// Downloads each job's member of the zip at `url` to its `dest`.
-pub fn fetch(agent: &Agent, url: &str, zip_size: u64, jobs: &[Job]) -> Result<()> {
+pub fn fetch(agent: &Agent, url: &str, zip_size: u64, jobs: &[Job], report: &dyn Report) -> Result<()> {
     let ranges = ranges(jobs)?;
     let total: u64 = ranges.iter().map(|r| r.end - r.start).sum();
     let workers = WORKERS.min(ranges.len());
@@ -333,20 +334,13 @@ pub fn fetch(agent: &Agent, url: &str, zip_size: u64, jobs: &[Job]) -> Result<()
                 }
             });
         }
-        if io::stderr().is_terminal() {
-            s.spawn(|| {
-                let show = || {
-                    let mb = |n: u64| n as f64 / 1e6;
-                    eprint!("\r{:.1} of {:.1} MB", mb(shared.received.load(Relaxed)), mb(total));
-                };
-                while !finished.load(Relaxed) {
-                    show();
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-                show();
-                eprintln!();
-            });
-        }
+        s.spawn(|| {
+            while !finished.load(Relaxed) {
+                report.progress(shared.received.load(Relaxed), total, false);
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            report.progress(shared.received.load(Relaxed), total, true);
+        });
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 let closer = closer.clone();

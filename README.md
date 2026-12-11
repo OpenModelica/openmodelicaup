@@ -35,6 +35,7 @@ openmodelicaup default latest     # a channel, or one version from the list
 openmodelicaup default --unset    # back to the newest release
 openmodelicaup remove latest-v1.28.0-dev-2190-g0a1b2c3d4e
 openmodelicaup remove 1.16        # all versions of channel 1.16
+openmodelicaup gui                # the same in a window
 ```
 
 Each build is a directory `versions/<channel>-<version>` below the root (a
@@ -61,6 +62,21 @@ for it, so that no console window stays open.
 The root is `%LOCALAPPDATA%\Programs\OpenModelica` on Windows,
 `~/Library/Application Support/OpenModelica` on macOS and
 `~/.local/share/OpenModelica` elsewhere.
+
+## The window
+
+`openmodelicaup gui` opens a window with the installed versions and the
+channels. It installs and updates the build of a channel, removes a version,
+starts OMEdit of a version and makes a version current: the channel of the
+version when it is the newest of its channel, so that the updates of the
+channel follow, else the version.
+
+The window uses the controls of the system: Win32 on Windows, AppKit on macOS
+and GTK 3 on Linux. openmodelicaup loads GTK only when the window opens, so
+the commands also run where GTK is not installed. `self install` adds the
+window to the menu of the desktop on Linux
+(`~/.local/share/applications/openmodelicaup.desktop`) and to the Start menu on
+Windows.
 
 ## Settings
 
@@ -202,6 +218,14 @@ takes the new manifest of the same files as that of the installed build.
 
 ```sh
 cargo build --release
+```
+
+The Linux releases are linked against glibc 2.17, which is older than the
+glibc of any distribution that the builds of OpenModelica run on, with zig 0.16
+and cargo-zigbuild 0.23.3:
+
+```sh
+cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.17
 ```
 
 From Linux, for macOS (as the OpenModelica CI does, with zig 0.16 and

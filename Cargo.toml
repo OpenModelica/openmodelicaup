@@ -17,10 +17,45 @@ sha2 = "0.10"
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
 zip = { version = "8", default-features = false, features = ["deflate-flate2"] }
 
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+libloading = "0.9"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+  "std",
+  "NSGeometry",
+  "NSIndexSet",
+  "NSNotification",
+  "NSObject",
+  "NSString",
+] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+  "std",
+  "NSAlert",
+  "NSApplication",
+  "NSButton",
+  "NSControl",
+  "NSGraphics",
+  "NSMenu",
+  "NSMenuItem",
+  "NSPopUpButton",
+  "NSProgressIndicator",
+  "NSResponder",
+  "NSRunningApplication",
+  "NSScrollView",
+  "NSTableColumn",
+  "NSTableHeaderView",
+  "NSTableView",
+  "NSText",
+  "NSTextField",
+  "NSUserInterfaceItemIdentification",
+  "NSView",
+  "NSWindow",
+] }
 
-# The `current` junction and the programs that run.
+# The `current` junction, the programs that run and the window of gui.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
@@ -31,7 +66,17 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_ProcessStatus",
   "Win32_System_SystemServices",
   "Win32_System_Threading",
+  "Win32_System_Console",
+  "Win32_System_LibraryLoader",
+  "Win32_Graphics_Gdi",
+  "Win32_UI_Controls",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
 ] }
+
+[build-dependencies]
+embed-resource = "3"
 
 [dev-dependencies]
 tempfile = "3"

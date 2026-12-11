@@ -1,6 +1,8 @@
 mod elf;
 mod fetch;
+mod gui;
 mod manifest;
+mod report;
 mod settings;
 mod store;
 mod sys;
@@ -11,7 +13,8 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
-use manifest::{Index, Manifest};
+use manifest::{Build, Index, Manifest};
+use report::Stderr;
 use settings::Settings;
 use store::Store;
 
@@ -41,6 +44,8 @@ commands:
       the older versions of the channel but the N newest (default 3).
   list
       List the installed versions; * marks the current one.
+  gui
+      Open a window to install, update, remove and start the versions.
   default NAME | default --unset
       Make version NAME current, or the newest version of channel NAME, also
       after updates. --unset goes back to the newest release (a version of
@@ -52,8 +57,9 @@ commands:
       needs newer glibc or libstdc++ versions than this computer has says
       so, in red on a terminal.
   self install
-      Copy this program to DIR/bin, next to the launchers. install.sh and
-      install.ps1 of the releases use it.
+      Copy this program to DIR/bin, next to the launchers, and add gui to
+      the menu of the desktop (Linux) or the Start menu (Windows).
+      install.sh and install.ps1 of the releases use it.
   self update
       Replace this program with the one of the newest release, if they
       differ.
@@ -105,18 +111,30 @@ fn channels(index_url: &str) -> Result<()> {
     Ok(())
 }
 
+/// The channels with builds for this computer, and those builds.
+pub fn builds_here(index: &Index) -> Vec<(&str, Vec<(&str, &Build)>)> {
+    let platforms = platforms();
+    let here = |key: &&String| platforms.iter().any(|p| key.strip_suffix("-cli").unwrap_or(key) == p);
+    (index.channels.iter())
+        .map(|(channel, builds)| {
+            let mine = builds.iter().filter(|(key, _)| here(key));
+            (
+                channel.as_str(),
+                mine.map(|(key, build)| (key.as_str(), build)).collect::<Vec<_>>(),
+            )
+        })
+        .filter(|(_, builds)| !builds.is_empty())
+        .collect()
+}
+
 /// A line for each channel with the builds for this computer, and whether a
 /// build needs glibc or libstdc++ versions that `system` does not have. Such
 /// a build says what it needs, in red with `color`.
 fn channel_lines(index: &Index, system: &elf::Versions, color: bool) -> (Vec<String>, bool) {
-    let platforms = platforms();
     let (mut lines, mut any) = (Vec::new(), false);
-    for (channel, builds) in &index.channels {
+    for (channel, builds) in builds_here(index) {
         let mut mine = Vec::new();
         for (key, build) in builds {
-            if !platforms.iter().any(|p| key.strip_suffix("-cli").unwrap_or(key) == p) {
-                continue;
-            }
             let unmet = build.unmet(system);
             if unmet.is_empty() {
                 mine.push(format!("{key} {}", build.version));
@@ -127,9 +145,7 @@ fn channel_lines(index: &Index, system: &elf::Versions, color: bool) -> (Vec<Str
             let text = format!("{key} {} (needs {})", build.version, needs.join(", "));
             mine.push(if color { format!("\x1b[31m{text}\x1b[0m") } else { text });
         }
-        if !mine.is_empty() {
-            lines.push(format!("{channel}: {}", mine.join(", ")));
-        }
+        lines.push(format!("{channel}: {}", mine.join(", ")));
     }
     (lines, any)
 }
@@ -321,12 +337,65 @@ fn self_update() -> Result<()> {
     Ok(())
 }
 
+/// Adds `openmodelicaup gui` to the menu of the desktop, as `exe` in the
+/// desktop entry openmodelicaup.desktop.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn add_to_menu(exe: &Path) -> Result<Option<PathBuf>> {
+    let data = env("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env("HOME").map(|h| Path::new(&h).join(".local").join("share")));
+    let (Some(data), Some(exe)) = (data, exe.to_str()) else {
+        return Ok(None);
+    };
+    if exe.contains(['"', '`', '$', '\\', '%', '\n']) {
+        return Ok(None);
+    }
+    let dir = data.join("applications");
+    let path = dir.join("openmodelicaup.desktop");
+    let text = format!(
+        "[Desktop Entry]\nType=Application\nName=openmodelicaup\nComment=Install and update OpenModelica\n\
+         Exec=\"{exe}\" gui\nIcon=system-software-install\nTerminal=false\nCategories=Development;\n"
+    );
+    std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    sys::write_launcher(&path, &text).with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(Some(path))
+}
+
+/// Adds `openmodelicaup gui` to the Start menu, as a shortcut that
+/// PowerShell writes.
+#[cfg(windows)]
+fn add_to_menu(exe: &Path) -> Result<Option<PathBuf>> {
+    let Some(appdata) = env("APPDATA") else {
+        return Ok(None);
+    };
+    let path = Path::new(&appdata).join(r"Microsoft\Windows\Start Menu\Programs\openmodelicaup.lnk");
+    let script = "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:OPENMODELICAUP_LNK); \
+                  $s.TargetPath = $env:OPENMODELICAUP_EXE; $s.Arguments = 'gui'; \
+                  $s.Description = 'Install and update OpenModelica'; $s.Save()";
+    let status = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("OPENMODELICAUP_LNK", &path)
+        .env("OPENMODELICAUP_EXE", exe)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .context("cannot run PowerShell")?;
+    if !status.success() {
+        bail!("PowerShell could not write {}", path.display());
+    }
+    Ok(Some(path))
+}
+
+#[cfg(target_os = "macos")]
+fn add_to_menu(_exe: &Path) -> Result<Option<PathBuf>> {
+    Ok(None)
+}
+
 /// The store at root, which only update creates.
-fn installed(root: &Path) -> Result<Store> {
+fn installed(root: &Path) -> Result<Store<'static>> {
     if !root.join("versions").is_dir() {
         bail!("nothing is installed in {}", root.display());
     }
-    Store::open(root)
+    Store::open(root, &Stderr)
 }
 
 fn run() -> Result<()> {
@@ -384,7 +453,7 @@ fn run() -> Result<()> {
         }
         (["update", ..], false) if words.len() <= 2 => {
             let root = o.root(&s)?.value;
-            let store = Store::open(&root)?;
+            let store = Store::open(&root, &Stderr)?;
             let u = store.update(&o.index(&s)?.value, words.get(1).copied(), cli, keep, force)?;
             if u.linked + u.fetched == 0 {
                 eprintln!("{} is up to date", u.name);
@@ -393,7 +462,17 @@ fn run() -> Result<()> {
             eprintln!("{current} is current: {}", root.join("current").display());
             path_hint(&root);
         }
-        (["list"], false) => installed(&o.root(&s)?.value)?.list()?,
+        (["list"], false) => {
+            let store = installed(&o.root(&s)?.value)?;
+            for v in store.list()? {
+                println!("{} {}", if v.current { '*' } else { ' ' }, v.name);
+            }
+            match store.chosen() {
+                Some(chosen) => println!("default: {chosen}"),
+                None => println!("default: the newest release"),
+            }
+        }
+        (["gui"], false) => gui::run(o.root(&s)?.value, o.index(&s)?.value)?,
         (["default", _], false) | (["default"], true) => {
             let root = o.root(&s)?.value;
             let store = installed(&root)?;
@@ -408,7 +487,13 @@ fn run() -> Result<()> {
         (["self", "install"], false) => {
             let root = o.root(&s)?.value;
             let exe = std::env::current_exe().context("cannot find this program")?;
-            eprintln!("installed {}", install_self(&exe, &root)?.display());
+            let installed = install_self(&exe, &root)?;
+            eprintln!("installed {}", installed.display());
+            match add_to_menu(&installed) {
+                Ok(Some(entry)) => eprintln!("added openmodelicaup gui to the menu: {}", entry.display()),
+                Ok(None) => {}
+                Err(e) => eprintln!("warning: cannot add openmodelicaup gui to the menu: {e:#}"),
+            }
             path_hint(&root);
         }
         _ => bail!("{USAGE}"),

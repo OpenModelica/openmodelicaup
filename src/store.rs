@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 use crate::elf;
 use crate::fetch::{self, Job};
 use crate::manifest::{Build, Index, Manifest, join_url};
+use crate::report::Report;
 use crate::sys;
 
 #[derive(Serialize, Deserialize)]
@@ -63,10 +64,19 @@ pub struct Updated {
     pub fetched: usize,
 }
 
-pub struct Store {
+/// An installed version, for `list` and `gui`.
+pub struct Installed {
+    pub name: String,
+    pub channel: String,
+    pub home: PathBuf,
+    pub current: bool,
+}
+
+pub struct Store<'r> {
     root: PathBuf,
     versions: PathBuf,
     _lock: File,
+    report: &'r dyn Report,
 }
 
 /// A version as `git describe` gives it, in the order of SemVer and then of the
@@ -160,6 +170,7 @@ pub fn find_build<'a>(
     channel: &str,
     cli: bool,
     system: &elf::Versions,
+    report: &dyn Report,
 ) -> Result<(String, &'a Build, bool)> {
     let builds = index
         .channels
@@ -181,9 +192,9 @@ pub fn find_build<'a>(
         }
         return match find(true) {
             Some(b) if missing(b).is_empty() => {
-                eprintln!(
+                report.note(&format!(
                     "channel {channel}: the build with the GUI clients needs {needs}; installing the command-line tools (--force installs it anyway)"
-                );
+                ));
                 found(b, true)
             }
             Some(b) => bail!("channel {channel} needs {}; --force installs it anyway", missing(b)),
@@ -196,7 +207,9 @@ pub fn find_build<'a>(
             bail!("channel {channel} needs {needs}; --force installs it anyway");
         }
         if !cli {
-            eprintln!("channel {channel} has only the command-line tools for this computer");
+            report.note(&format!(
+                "channel {channel} has only the command-line tools for this computer"
+            ));
         }
         return found(build, true);
     }
@@ -208,8 +221,8 @@ pub fn find_build<'a>(
     );
 }
 
-impl Store {
-    pub fn open(root: &Path) -> Result<Store> {
+impl<'r> Store<'r> {
+    pub fn open(root: &Path, report: &'r dyn Report) -> Result<Store<'r>> {
         let versions = root.join("versions");
         fs::create_dir_all(&versions).with_context(|| format!("cannot create {}", versions.display()))?;
         let lock = File::options()
@@ -227,6 +240,7 @@ impl Store {
             root: root.to_owned(),
             versions,
             _lock: lock,
+            report,
         })
     }
 
@@ -250,7 +264,7 @@ impl Store {
                 .and_then(|b| Ok(serde_json::from_slice(&b)?))
             {
                 Ok(state) => out.push((name.to_owned(), state)),
-                Err(e) => eprintln!("warning: ignoring {}: {e}", path.display()),
+                Err(e) => self.report.note(&format!("warning: ignoring {}: {e}", path.display())),
             }
         }
         out.sort_by_cached_key(|(n, s)| (Version::parse(&version_of(n, s)), s.created.clone(), n.clone()));
@@ -268,7 +282,7 @@ impl Store {
     }
 
     /// The version or channel that `default` chose.
-    fn chosen(&self) -> Option<String> {
+    pub fn chosen(&self) -> Option<String> {
         let chosen = fs::read_to_string(self.root.join("default")).ok()?;
         Some(chosen.trim().to_owned()).filter(|c| !c.is_empty())
     }
@@ -366,7 +380,7 @@ impl Store {
         let agent = fetch::agent();
         let index = Index::parse(&fetch::get(&agent, index_url)?)?;
         let system = if force { elf::Versions::new() } else { elf::system() };
-        let (manifest_url, build, cli) = find_build(index_url, &index, channel, cli, &system)?;
+        let (manifest_url, build, cli) = find_build(index_url, &index, channel, cli, &system, self.report)?;
         // The index names the manifest of the build, so an installed build
         // needs no download.
         let updated = match installed.iter().find(|(_, s)| s.manifest_sha256 == build.sha256) {
@@ -491,11 +505,11 @@ impl Store {
         updated.linked = manifest.files.len() - jobs.len();
         updated.fetched = jobs.len();
         let mb = jobs.iter().map(|j| j.entry.length).sum::<u64>() as f64 / 1e6;
-        eprintln!(
+        self.report.note(&format!(
             "{}: {} files are installed already, {} to download ({mb:.1} MB)",
             updated.name, updated.linked, updated.fetched
-        );
-        fetch::fetch(agent, zip, manifest.zip_size, &jobs)?;
+        ));
+        fetch::fetch(agent, zip, manifest.zip_size, &jobs, self.report)?;
         for (link, dest) in manifest.links.iter().zip(&links) {
             sys::symlink(&link.target, dest).with_context(|| format!("cannot create {}", dest.display()))?;
         }
@@ -526,22 +540,23 @@ impl Store {
             .filter(|(_, s)| s.channel == channel && s.cli == cli);
         for (name, _) in same.skip(keep) {
             if Some(name) != current.as_ref() && !self.delete(name) {
-                eprintln!("kept {name}: a program from it runs");
+                self.report.note(&format!("kept {name}: a program from it runs"));
             }
         }
         Ok(())
     }
 
-    pub fn list(&self) -> Result<()> {
+    /// The installed versions, oldest first.
+    pub fn list(&self) -> Result<Vec<Installed>> {
         let current = self.current();
-        for (name, _) in self.installed()? {
-            println!("{} {name}", if Some(&name) == current.as_ref() { '*' } else { ' ' });
-        }
-        match self.chosen() {
-            Some(chosen) => println!("default: {chosen}"),
-            None => println!("default: the newest release"),
-        }
-        Ok(())
+        Ok((self.installed()?.into_iter())
+            .map(|(name, state)| Installed {
+                home: self.versions.join(&name),
+                current: current.as_ref() == Some(&name),
+                channel: state.channel,
+                name,
+            })
+            .collect())
     }
 
     /// Chooses the version or the channel that is current; None goes back to
@@ -593,7 +608,7 @@ impl Store {
         let mut running = Vec::new();
         for n in &names {
             if self.delete(n) {
-                eprintln!("removed {n}");
+                self.report.note(&format!("removed {n}"));
             } else {
                 running.push(n.as_str());
             }
@@ -653,7 +668,8 @@ impl Store {
                 continue;
             }
             if path.exists() && !ours(&path) {
-                eprintln!("kept {}: it is not a launcher", path.display());
+                self.report
+                    .note(&format!("kept {}: it is not a launcher", path.display()));
                 continue;
             }
             sys::write_launcher(&path, text).with_context(|| format!("cannot write {}", path.display()))?;
@@ -666,6 +682,7 @@ impl Store {
 mod tests {
     use super::*;
     use crate::fetch::tests::{Item, write_zip};
+    use crate::report::Stderr;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
@@ -785,7 +802,7 @@ mod tests {
         let served = Files::default();
         publish(&served, "latest", &v1, "v1", "1000");
         let index = format!("{}/channels.json", serve(served.clone()));
-        let store = Store::open(root.path()).unwrap();
+        let store = Store::open(root.path(), &Stderr).unwrap();
 
         let u = store.update(&index, None, false, 2, false).unwrap();
         assert_eq!((u.name.as_str(), u.linked, u.fetched), ("latest-v1", 0, 4));
@@ -855,13 +872,29 @@ mod tests {
         );
         let index = Index::parse(index.as_bytes()).unwrap();
         let system = |glibc: &str| elf::Versions::from([("GLIBC".to_owned(), glibc.to_owned())]);
-        let cli =
-            |glibc: &str| find_build("http://x/channels.json", &index, "latest", false, &system(glibc)).map(|b| b.2);
+        let cli = |glibc: &str| {
+            find_build(
+                "http://x/channels.json",
+                &index,
+                "latest",
+                false,
+                &system(glibc),
+                &Stderr,
+            )
+            .map(|b| b.2)
+        };
         assert!(!cli("2.39").unwrap());
         assert!(cli("2.28").unwrap());
         let error = cli("2.17").unwrap_err().to_string();
         assert!(error.contains("GLIBC 2.28 (this computer has 2.17)"), "{error}");
-        let unknown = find_build("http://x/channels.json", &index, "latest", false, &elf::Versions::new());
+        let unknown = find_build(
+            "http://x/channels.json",
+            &index,
+            "latest",
+            false,
+            &elf::Versions::new(),
+            &Stderr,
+        );
         assert!(!unknown.unwrap().2);
     }
 
@@ -879,7 +912,7 @@ mod tests {
             files.insert("channels.json".into(), index.into_bytes());
         }
         let index = format!("{}/channels.json", serve(served.clone()));
-        let store = Store::open(root.path()).unwrap();
+        let store = Store::open(root.path(), &Stderr).unwrap();
         let error = store.update(&index, None, false, 2, false).err().unwrap().to_string();
         assert!(error.contains("GLIBC 99.0") && error.contains("--force"), "{error}");
         let u = store.update(&index, None, false, 2, true).unwrap();
@@ -905,7 +938,7 @@ mod tests {
             files.insert("channels.json".into(), index.into_bytes());
         }
         let index = format!("{}/channels.json", serve(served.clone()));
-        let store = Store::open(root.path()).unwrap();
+        let store = Store::open(root.path(), &Stderr).unwrap();
         let u = store.update(&index, Some("1.27"), false, 2, false).unwrap();
         assert_eq!(u.name, "1.27-cli-v1.27.2");
         let u = store.update(&index, None, false, 2, false).unwrap();
@@ -927,7 +960,7 @@ mod tests {
         let served = Files::default();
         publish(&served, "latest", &items, "v1", "1000");
         let index = format!("{}/channels.json", serve(served.clone()));
-        let store = Store::open(root.path()).unwrap();
+        let store = Store::open(root.path(), &Stderr).unwrap();
         store.update(&index, None, false, 2, false).unwrap();
         let current = root.path().join("current");
         assert_eq!(
@@ -1005,7 +1038,7 @@ mod tests {
             "1000",
         );
         let index = format!("{}/channels.json", serve(served.clone()));
-        let store = Store::open(root.path()).unwrap();
+        let store = Store::open(root.path(), &Stderr).unwrap();
         fs::create_dir_all(root.path().join("bin")).unwrap();
         fs::write(root.path().join("bin").join("mine"), "#!/bin/sh\n# mine\n").unwrap();
 
@@ -1072,7 +1105,7 @@ mod tests {
         let served = Files::default();
         let items = [Item::File("bin/x", b"x", false)];
         let index = format!("{}/channels.json", serve(served.clone()));
-        let store = Store::open(root.path()).unwrap();
+        let store = Store::open(root.path(), &Stderr).unwrap();
         let update = |channel: &str, version: &str, created: &str| {
             publish(&served, channel, &items, version, created);
             store.update(&index, Some(channel), false, 2, false).unwrap();
