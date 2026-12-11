@@ -27,8 +27,10 @@ the running program aside.
 
 ```sh
 openmodelicaup channels           # the channels with a build for this computer
+openmodelicaup channels latest    # the builds of channel latest that the server keeps
 openmodelicaup update latest      # --cli for the build without GUI clients
 openmodelicaup update 1.27
+openmodelicaup update latest v2.0.0-dev-99-g2696ee5c4a   # an older build; deletes nothing
 openmodelicaup update             # the channel of the current version
 openmodelicaup list
 openmodelicaup default latest     # a channel, or one version from the list
@@ -131,10 +133,14 @@ zip of each version has a name of its own. Publish each build in this order:
    `OpenModelica-v1.28.0-dev-2214-g86199a88e7-x86_64-windows.zip`, and write
    the manifest with that name as its `zip` (the default).
 2. Hard-link the zip to its usual name, for those who download it by hand,
-   and replace the manifest, each through a rename of a temporary file.
+   and replace the manifest, each through a rename of a temporary file. Also
+   write the manifest under the name of the version
+   (`OpenModelica-v1.28.0-dev-2214-g86199a88e7-x86_64-windows.zip.manifest.json`),
+   for the older builds of the channel index.
 3. Delete the zips of older builds once no manifest names them and a client
-   has had the time to finish. The OpenModelica CI keeps the zips of the two
-   newest versions.
+   has had the time to finish. For the OpenModelica nightly,
+   `nightly-retention.py` of the LINUX_BUILDS job does this: it keeps the
+   builds of the last 30 days and the first build of each month for 6 months.
 
 A build of the same version again replaces its zip. A client that is in the
 middle of reading it fails the size or SHA-256 check and keeps its installed
@@ -179,7 +185,10 @@ build of both architectures), with `-cli` for the build without GUI clients.
 The manifest URLs are relative to the index. `sha256` is that of the
 manifest: a client that has installed the build does not fetch the manifest.
 `requires` is that of the manifest (see below), so that a client can choose a
-build without fetching the manifests.
+build without fetching the manifests. `older` lists the older builds that the
+server keeps, newest first, each with `manifest`, `sha256`, `version` and
+`requires`: `channels CHANNEL` lists them and `update CHANNEL VERSION`
+installs one.
 
 ### The manifest
 

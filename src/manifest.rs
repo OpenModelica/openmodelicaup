@@ -80,6 +80,9 @@ pub struct Build {
     /// The requires of the manifest.
     #[serde(default)]
     pub requires: BTreeMap<String, Versions>,
+    /// The older builds of the channel that the server keeps, newest first.
+    #[serde(default)]
+    pub older: Vec<Build>,
 }
 
 impl Build {
