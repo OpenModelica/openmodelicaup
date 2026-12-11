@@ -34,14 +34,16 @@ omc-latest, runs the newest version of CHANNEL that has the program, and
 NAME the current version.
 
 commands:
-  update [CHANNEL [--cli]] [--keep N] [--force]
-      Install the newest build of CHANNEL, e.g. latest or 1.27. --cli
+  update [CHANNEL [VERSION] [--cli]] [--keep N] [--force]
+      Install the newest build of CHANNEL, e.g. latest or 1.27, or its
+      build VERSION, which channels CHANNEL lists. --cli
       selects the build without the GUI clients, which is also used when
       the channel has no other for this computer, or when on Linux only
       that one finds the glibc and libstdc++ versions that it needs.
       --force installs the build without that check. Without CHANNEL,
       update the channel of the current version (latest if none). Delete
-      the older versions of the channel but the N newest (default 3).
+      the older versions of the channel but the N newest (default 3), but
+      not with VERSION.
   list
       List the installed versions; * marks the current one.
   gui
@@ -52,8 +54,9 @@ commands:
       numbers only, as v1.27.2), or the newest build if there is none.
   remove NAME
       Delete version NAME, or all versions of channel NAME.
-  channels
-      List the channels that have a build for this computer. A build that
+  channels [CHANNEL]
+      List the channels that have a build for this computer, or the
+      builds of CHANNEL that the server keeps, newest first. A build that
       needs newer glibc or libstdc++ versions than this computer has says
       so, in red on a terminal.
   self install
@@ -92,12 +95,15 @@ pub fn platforms() -> Vec<String> {
     }
 }
 
-fn channels(index_url: &str) -> Result<()> {
+fn channels(index_url: &str, channel: Option<&str>) -> Result<()> {
     use std::io::IsTerminal;
     let index = Index::parse(&fetch::get(&fetch::agent(), index_url)?)?;
     let system = elf::system();
     let color = std::io::stdout().is_terminal() && env("NO_COLOR").is_none();
-    let (lines, unmet) = channel_lines(&index, &system, color);
+    let (lines, unmet) = match channel {
+        Some(channel) => build_lines(&index, channel, &system, color)?,
+        None => channel_lines(&index, &system, color),
+    };
     for line in lines {
         println!("{line}");
     }
@@ -127,6 +133,18 @@ pub fn builds_here(index: &Index) -> Vec<(&str, Vec<(&str, &Build)>)> {
         .collect()
 }
 
+/// `text` for `build`, with what it needs that `system` does not have, in
+/// red with `color`; and whether it needs something.
+fn needs(text: String, build: &Build, system: &elf::Versions, color: bool) -> (String, bool) {
+    let unmet = build.unmet(system);
+    if unmet.is_empty() {
+        return (text, false);
+    }
+    let needs: Vec<String> = unmet.iter().map(|(prefix, v)| format!("{prefix} {v}")).collect();
+    let text = format!("{text} (needs {})", needs.join(", "));
+    (if color { format!("\x1b[31m{text}\x1b[0m") } else { text }, true)
+}
+
 /// A line for each channel with the builds for this computer, and whether a
 /// build needs glibc or libstdc++ versions that `system` does not have. Such
 /// a build says what it needs, in red with `color`.
@@ -135,19 +153,38 @@ fn channel_lines(index: &Index, system: &elf::Versions, color: bool) -> (Vec<Str
     for (channel, builds) in builds_here(index) {
         let mut mine = Vec::new();
         for (key, build) in builds {
-            let unmet = build.unmet(system);
-            if unmet.is_empty() {
-                mine.push(format!("{key} {}", build.version));
-                continue;
-            }
-            any = true;
-            let needs: Vec<String> = unmet.iter().map(|(prefix, v)| format!("{prefix} {v}")).collect();
-            let text = format!("{key} {} (needs {})", build.version, needs.join(", "));
-            mine.push(if color { format!("\x1b[31m{text}\x1b[0m") } else { text });
+            let (text, unmet) = needs(format!("{key} {}", build.version), build, system, color);
+            any |= unmet;
+            mine.push(text);
         }
         lines.push(format!("{channel}: {}", mine.join(", ")));
     }
     (lines, any)
+}
+
+/// A line for each version of `channel` that the server keeps, newest
+/// first, with its builds for this computer, as channel_lines.
+fn build_lines(index: &Index, channel: &str, system: &elf::Versions, color: bool) -> Result<(Vec<String>, bool)> {
+    let builds = (builds_here(index).into_iter())
+        .find(|(c, _)| *c == channel)
+        .with_context(|| format!("channel {channel} has no build for this computer"))?
+        .1;
+    let (mut versions, mut any): (Vec<(&str, Vec<String>)>, bool) = (Vec::new(), false);
+    for (key, build) in builds {
+        for b in std::iter::once(build).chain(&build.older) {
+            let (text, unmet) = needs(key.to_owned(), b, system, color);
+            any |= unmet;
+            match versions.iter_mut().find(|(v, _)| *v == b.version) {
+                Some((_, keys)) => keys.push(text),
+                None => versions.push((&b.version, vec![text])),
+            }
+        }
+    }
+    versions.sort_by_cached_key(|(v, _)| std::cmp::Reverse(store::Version::parse(v)));
+    let lines = (versions.into_iter())
+        .map(|(v, keys)| format!("{v}: {}", keys.join(", ")))
+        .collect();
+    Ok((lines, any))
 }
 
 fn manifest(zip: &Path, zip_url: Option<&str>, version: Option<&str>, out: Option<PathBuf>) -> Result<()> {
@@ -451,10 +488,14 @@ fn run() -> Result<()> {
                 eprintln!("The versions in {} stay there.", old.display());
             }
         }
-        (["update", ..], false) if words.len() <= 2 => {
+        (["update", ..], false) if words.len() <= 3 => {
             let root = o.root(&s)?.value;
             let store = Store::open(&root, &Stderr)?;
-            let u = store.update(&o.index(&s)?.value, words.get(1).copied(), cli, keep, force)?;
+            let index = o.index(&s)?.value;
+            let u = match words[..] {
+                [_, channel, version] => store.update_to(&index, channel, version, cli, force)?,
+                _ => store.update(&index, words.get(1).copied(), cli, keep, force)?,
+            };
             if u.linked + u.fetched == 0 {
                 eprintln!("{} is up to date", u.name);
             }
@@ -482,7 +523,8 @@ fn run() -> Result<()> {
             path_hint(&root);
         }
         (["remove", name], false) => installed(&o.root(&s)?.value)?.remove(name)?,
-        (["channels"], false) => channels(&o.index(&s)?.value)?,
+        (["channels"], false) => channels(&o.index(&s)?.value, None)?,
+        (["channels", channel], false) => channels(&o.index(&s)?.value, Some(channel))?,
         (["self", "update"], false) => self_update()?,
         (["self", "install"], false) => {
             let root = o.root(&s)?.value;
@@ -540,6 +582,39 @@ mod tests {
         assert!(lines[0].contains("\x1b[31m"), "{lines:?}");
         let (lines, unmet) = channel_lines(&index, &crate::elf::Versions::new(), true);
         assert!(!unmet && !lines[0].contains('\x1b'));
+    }
+
+    #[test]
+    fn lists_the_builds_of_a_channel() {
+        let (arch, platform) = (std::env::consts::ARCH, super::platforms().remove(0));
+        let build = |version: &str, glibc: &str, older: &str| {
+            format!(
+                r#"{{"manifest":"m","sha256":"s","version":"{version}","requires":{{"{arch}":{{"GLIBC":"{glibc}"}}}}{older}}}"#
+            )
+        };
+        let older = format!(
+            r#","older":[{},{}]"#,
+            build("v2.0.0-dev-5-gb", "2.34", ""),
+            build("v2.0.0-dev-1-ga", "2.28", "")
+        );
+        let index = format!(
+            r#"{{"format":2,"channels":{{"latest":{{"{platform}":{},"{platform}-cli":{}}}}}}}"#,
+            build("v2.0.0-dev-9-gc", "2.28", &older),
+            build("v2.0.0-dev-9-gc", "2.28", "")
+        );
+        let index = crate::Index::parse(index.as_bytes()).unwrap();
+        let system = crate::elf::Versions::from([("GLIBC".to_owned(), "2.28".to_owned())]);
+        let (lines, unmet) = super::build_lines(&index, "latest", &system, false).unwrap();
+        assert!(unmet);
+        assert_eq!(
+            lines,
+            [
+                format!("v2.0.0-dev-9-gc: {platform}, {platform}-cli"),
+                format!("v2.0.0-dev-5-gb: {platform} (needs GLIBC 2.34)"),
+                format!("v2.0.0-dev-1-ga: {platform}"),
+            ]
+        );
+        assert!(super::build_lines(&index, "1.27", &system, false).is_err());
     }
 
     #[test]

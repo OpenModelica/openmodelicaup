@@ -83,7 +83,7 @@ pub struct Store<'r> {
 /// commits since the tag: v2.0.0-dev-99-gabc < v2.0.0-dev-115-gdef,
 /// v1.27.0-dev.beta.3 < v1.27.0 < v1.27.0-2-gabc.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct Version {
+pub struct Version {
     core: Vec<u64>,
     release: bool,
     pre: Vec<Ident>,
@@ -97,7 +97,7 @@ enum Ident {
 }
 
 impl Version {
-    fn parse(version: &str) -> Option<Version> {
+    pub fn parse(version: &str) -> Option<Version> {
         let v = version.strip_prefix('v').unwrap_or(version);
         let (tag, commits) = match v.rsplit_once("-g") {
             Some((rest, hash)) if !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()) => {
@@ -219,6 +219,26 @@ pub fn find_build<'a>(
         platforms.join(" or "),
         others.join(", ")
     );
+}
+
+/// The manifest URL of `version` of a channel whose build is `build`: that
+/// build or one of its older builds.
+fn build_version<'a>(
+    index_url: &str,
+    build: &'a Build,
+    channel: &str,
+    version: &str,
+    system: &elf::Versions,
+) -> Result<(String, &'a Build)> {
+    let wanted = version.trim_start_matches('v');
+    let found = (std::iter::once(build).chain(&build.older))
+        .find(|b| b.version.trim_start_matches('v') == wanted)
+        .with_context(|| format!("channel {channel} has no build {version}; see openmodelicaup channels {channel}"))?;
+    let needs = elf::describe(&found.unmet(system), system);
+    if !needs.is_empty() {
+        bail!("{} needs {needs}; --force installs it anyway", found.version);
+    }
+    Ok((join_url(index_url, &found.manifest), found))
 }
 
 impl<'r> Store<'r> {
@@ -358,6 +378,24 @@ impl<'r> Store<'r> {
         keep: usize,
         force: bool,
     ) -> Result<Updated> {
+        self.get(index_url, channel, None, cli, Some(keep), force)
+    }
+
+    /// Installs `version` of `channel`, the newest build or an older one that
+    /// the server keeps, and deletes no version.
+    pub fn update_to(&self, index_url: &str, channel: &str, version: &str, cli: bool, force: bool) -> Result<Updated> {
+        self.get(index_url, Some(channel), Some(version), cli, None, force)
+    }
+
+    fn get(
+        &self,
+        index_url: &str,
+        channel: Option<&str>,
+        version: Option<&str>,
+        cli: bool,
+        keep: Option<usize>,
+        force: bool,
+    ) -> Result<Updated> {
         self.clean()?;
         let installed = self.installed()?;
         let current = self.current();
@@ -381,6 +419,10 @@ impl<'r> Store<'r> {
         let index = Index::parse(&fetch::get(&agent, index_url)?)?;
         let system = if force { elf::Versions::new() } else { elf::system() };
         let (manifest_url, build, cli) = find_build(index_url, &index, channel, cli, &system, self.report)?;
+        let (manifest_url, build) = match version {
+            Some(v) => build_version(index_url, build, channel, v, &system)?,
+            None => (manifest_url, build),
+        };
         // The index names the manifest of the build, so an installed build
         // needs no download.
         let updated = match installed.iter().find(|(_, s)| s.manifest_sha256 == build.sha256) {
@@ -392,7 +434,9 @@ impl<'r> Store<'r> {
             None => self.fetch_build(&agent, &manifest_url, channel, cli, &installed)?,
         };
         self.select_current()?;
-        self.prune(channel, cli, keep)?;
+        if let Some(keep) = keep {
+            self.prune(channel, cli, keep)?;
+        }
         self.launchers()?;
         Ok(updated)
     }
@@ -917,6 +961,46 @@ mod tests {
         assert!(error.contains("GLIBC 99.0") && error.contains("--force"), "{error}");
         let u = store.update(&index, None, false, 2, true).unwrap();
         assert_eq!(u.name, "latest-v1");
+    }
+
+    #[test]
+    fn installs_an_older_build() {
+        let root = tempfile::tempdir().unwrap();
+        let served = Files::default();
+        let omc = |text: &'static [u8]| [Item::File("bin/omc", text, true)];
+        publish(&served, "latest", &omc(b"omc 1"), "v2.0.0-dev-1-gabc", "1000");
+        let old = served.lock().unwrap()["latest.manifest.json"].clone();
+        publish(&served, "latest", &omc(b"omc 2"), "v2.0.0-dev-2-gdef", "2000");
+        {
+            let mut files = served.lock().unwrap();
+            files.insert("old.json".into(), old.clone());
+            let sha256 = fetch::hex(&Sha256::digest(&old));
+            let index = String::from_utf8(files["channels.json"].clone()).unwrap();
+            let newest = r#""version":"v2.0.0-dev-2-gdef""#;
+            let older = format!(
+                r#"{newest},"older":[{{"manifest":"builds/latest/old.json","sha256":"{sha256}","version":"v2.0.0-dev-1-gabc"}}]"#
+            );
+            files.insert("channels.json".into(), index.replace(newest, &older).into_bytes());
+        }
+        let index = format!("{}/channels.json", serve(served.clone()));
+        let store = Store::open(root.path(), &Stderr).unwrap();
+        store.update(&index, Some("latest"), false, 1, false).unwrap();
+        let u = store
+            .update_to(&index, "latest", "2.0.0-dev-1-gabc", false, false)
+            .unwrap();
+        assert_eq!(u.name, "latest-v2.0.0-dev-1-gabc");
+        assert_eq!(
+            fs::read(root.path().join("versions").join(&u.name).join("bin/omc")).unwrap(),
+            b"omc 1"
+        );
+        let names: Vec<String> = store.installed().unwrap().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["latest-v2.0.0-dev-1-gabc", "latest-v2.0.0-dev-2-gdef"]);
+        assert_eq!(store.current().unwrap(), "latest-v2.0.0-dev-2-gdef");
+        let error = store
+            .update_to(&index, "latest", "v2.0.0-dev-3-g123", false, false)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("has no build"), "{error}");
     }
 
     #[test]
