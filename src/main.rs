@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use manifest::{Build, Index, Manifest};
 use report::Stderr;
 use settings::Settings;
-use store::Store;
+use store::{Kind, Store};
 
 const INDEX: &str = "https://build.openmodelica.org/omc/builds/channels.json";
 /// Where self update, install.sh and install.ps1 find the newest release;
@@ -35,16 +35,18 @@ omc-latest, runs the newest version of CHANNEL that has the program, and
 NAME the current version.
 
 commands:
-  update [CHANNEL [VERSION] [--cli]] [--keep N] [--force]
+  update [CHANNEL [VERSION]] [--cli | --gui] [--keep N] [--force]
       Install the newest build of CHANNEL, e.g. latest or 1.27, or its
       build VERSION, which channels CHANNEL lists. --cli
       selects the build without the GUI clients, which is also used when
       the channel has no other for this computer, or when on Linux only
       that one finds the glibc and libstdc++ versions that it needs.
       --force installs the build without that check. Without CHANNEL,
-      update the channel of the current version (latest if none). Delete
-      the older versions of the channel but the N newest (default 3), but
-      not with VERSION.
+      update the channel of the current version (latest if none), of the
+      same kind; --gui selects the build with the GUI clients instead of
+      the one without. Delete the older versions of the channel but the N
+      newest (default: keep in the settings file, else 3), but not with
+      VERSION.
   list
       List the installed versions; * marks the current one.
   gui
@@ -68,7 +70,8 @@ commands:
       Replace this program with the one of the newest release, if they
       differ.
   settings [KEY VALUE | KEY --unset]
-      Show the settings, or change one in the settings file: root or index.
+      Show the settings, or change one in the settings file: root, index
+      or keep.
   manifest ZIP [--zip-url URL] [--build-version VERSION] [-o FILE]
       Write the manifest of ZIP to FILE (default ZIP.manifest.json). URL is
       where the zip is served, relative to the manifest (default: its name).
@@ -207,7 +210,10 @@ struct Picked<T> {
     from: &'static str,
 }
 
-fn pick<T>(values: [(Option<T>, &'static str); 3], default: impl FnOnce() -> Result<T>) -> Result<Picked<T>> {
+fn pick<T, const N: usize>(
+    values: [(Option<T>, &'static str); N],
+    default: impl FnOnce() -> Result<T>,
+) -> Result<Picked<T>> {
     for (value, from) in values {
         if let Some(value) = value {
             return Ok(Picked { value, from });
@@ -223,9 +229,11 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
+#[derive(Clone)]
 struct Options {
     root: Option<PathBuf>,
     index: Option<String>,
+    keep: Option<usize>,
 }
 
 impl Options {
@@ -249,14 +257,19 @@ impl Options {
         pick(values, || Ok(INDEX.to_owned()))
     }
 
+    fn keep(&self, s: &Settings) -> Result<Picked<usize>> {
+        pick([(self.keep, "--keep"), (s.keep, "settings file")], || Ok(3))
+    }
+
     fn show(&self, path: Option<&Path>, s: &Settings) -> Result<()> {
         match path {
             Some(path) => println!("settings file: {}", path.display()),
             None => println!("settings file: none (no HOME or APPDATA)"),
         }
-        let (root, index) = (self.root(s)?, self.index(s)?);
+        let (root, index, keep) = (self.root(s)?, self.index(s)?, self.keep(s)?);
         println!("root = {} ({})", root.value.display(), root.from);
         println!("index = {} ({})", index.value, index.from);
+        println!("keep = {} ({})", keep.value, keep.from);
         Ok(())
     }
 }
@@ -444,16 +457,19 @@ fn run() -> Result<()> {
     let mut o = Options {
         root: None,
         index: None,
+        keep: None,
     };
-    let (mut cli, mut keep, mut unset, mut force, mut words) = (false, 3, false, false, Vec::new());
+    let (mut kind, mut unset, mut force, mut words) = (Kind::Usual, false, false, Vec::new());
     let (mut zip_url, mut build_version, mut out) = (None, None, None);
     while let Some(arg) = args.next() {
         let mut value = |what: &str| args.next().with_context(|| format!("{arg} needs {what}"));
         match arg.as_str() {
             "--root" => o.root = Some(PathBuf::from(value("a directory")?)),
             "--index" => o.index = Some(value("a URL")?),
-            "--cli" => cli = true,
-            "--keep" => keep = value("a number")?.parse().context("--keep needs a number")?,
+            "--cli" | "--gui" if kind != Kind::Usual => bail!("use one of --cli and --gui"),
+            "--cli" => kind = Kind::Cli,
+            "--gui" => kind = Kind::Gui,
+            "--keep" => o.keep = Some(value("a number")?.parse().context("--keep needs a number")?),
             "--force" => force = true,
             "--unset" => unset = true,
             "--zip-url" => zip_url = Some(value("a URL")?),
@@ -494,8 +510,8 @@ fn run() -> Result<()> {
             let store = Store::open(&root, &Stderr)?;
             let index = o.index(&s)?.value;
             let u = match words[..] {
-                [_, channel, version] => store.update_to(&index, channel, version, cli, force)?,
-                _ => store.update(&index, words.get(1).copied(), cli, keep, force)?,
+                [_, channel, version] => store.update_to(&index, channel, version, kind, force)?,
+                _ => store.update(&index, words.get(1).copied(), kind, o.keep(&s)?.value, force)?,
             };
             if u.linked + u.fetched == 0 {
                 eprintln!("{} is up to date", u.name);
@@ -514,7 +530,7 @@ fn run() -> Result<()> {
                 None => println!("default: the newest release"),
             }
         }
-        (["gui"], false) => gui::run(o.root(&s)?.value, o.index(&s)?.value)?,
+        (["gui"], false) => gui::run(gui::Config::new(o, path, s)?)?,
         (["default", _], false) | (["default"], true) => {
             let root = o.root(&s)?.value;
             let store = installed(&root)?;

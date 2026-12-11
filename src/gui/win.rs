@@ -2,39 +2,43 @@
 //! of the common controls, which have the look of the system.
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 use anyhow::{Result, bail};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, MAX_PATH, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT,
     CreateFontIndirectW, CreatePen, CreateSolidBrush, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
     DeleteObject, DrawFocusRect, DrawTextW, FW_BOLD, FillRect, GetSysColor, GetSysColorBrush, HBRUSH, HDC, HFONT,
     PS_SOLID, Polygon, Polyline, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
+use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
 use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemServices::SS_LEFT;
 use windows_sys::Win32::UI::Controls::{
-    DRAWITEMSTRUCT, ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
-    MEASUREITEMSTRUCT, ODS_COMBOBOXEDIT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, ODT_COMBOBOX, PBM_SETPOS,
-    PBM_SETRANGE32, PROGRESS_CLASSW,
+    DRAWITEMSTRUCT, EM_SETCUEBANNER, ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
+    InitCommonControlsEx, MEASUREITEMSTRUCT, ODS_COMBOBOXEDIT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, ODT_COMBOBOX,
+    PBM_SETPOS, PBM_SETRANGE32, PROGRESS_CLASSW,
 };
 use windows_sys::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
     SetProcessDpiAwarenessContext, SystemParametersInfoForDpi,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows_sys::Win32::UI::Shell::{
+    BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::{App, BUTTONS, Button, Mark, TITLE, View, with_app};
+use super::{App, BUTTONS, Button, Config, Field, Mark, TITLE, View, with_app};
 
 const LIST: usize = 100;
 const CHANNELS: usize = 101;
 const PROGRAMS: usize = 102;
 const BUILDS: usize = 103;
+const CLI: usize = 104;
 /// The ids of the buttons are BUTTON + their index in BUTTONS.
 const BUTTON: usize = 200;
 const WAKE: u32 = WM_APP;
@@ -50,7 +54,8 @@ struct Controls {
     channel: HWND,
     channels: HWND,
     builds: HWND,
-    buttons: [HWND; 4],
+    cli: HWND,
+    buttons: [HWND; 5],
     progress: HWND,
     status: HWND,
 }
@@ -342,6 +347,15 @@ impl View for Controls {
         unsafe { EnableWindow(self.builds, (rows.len() > 1).into()) };
     }
 
+    fn set_cli(&self, checked: bool, enabled: bool) {
+        send(self.cli, BM_SETCHECK, usize::from(checked), 0);
+        unsafe { EnableWindow(self.cli, enabled.into()) };
+    }
+
+    fn cli(&self) -> bool {
+        send(self.cli, BM_GETCHECK, 0, 0) == 1
+    }
+
     fn selected_build(&self) -> Option<usize> {
         usize::try_from(send(self.builds, CB_GETCURSEL, 0, 0)).ok()
     }
@@ -398,6 +412,7 @@ fn set_font(c: &Controls, dpi: u32) {
         c.programs_label,
         c.programs,
         c.channel,
+        c.cli,
         c.channels,
         c.builds,
         c.progress,
@@ -436,7 +451,8 @@ fn layout(c: &Controls) {
     let (right, below) = (px(180), button + gap + line + button + gap + px(16) + gap + 2 * line);
     let (left, x2) = (inner - right - gap, margin + inner - right);
     let mut y = margin;
-    place(c.current, margin, y, inner, px(26));
+    place(c.current, margin, y, inner - px(110) - gap, px(26));
+    place(c.buttons[4], margin + inner - px(110), y, px(110), button);
     y += px(26) + gap;
     place(c.versions, margin, y, left, line);
     place(c.programs_label, x2, y, right, line);
@@ -449,7 +465,8 @@ fn layout(c: &Controls) {
     place(c.buttons[2], margin + px(130) + gap, y, px(130), button);
     place(c.buttons[3], x2, y, right, button);
     y += button + gap;
-    place(c.channel, margin, y, inner, line);
+    place(c.channel, margin, y, inner - px(200), line);
+    place(c.cli, margin + inner - px(200), y - px(2), px(200), line + px(4));
     y += line;
     let install = px(150);
     let channels = px(140);
@@ -541,7 +558,237 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
     }
 }
 
+/// The ids of the fields of the settings dialog are EDITS + their index.
+const EDITS: usize = 300;
+const CHOOSE: usize = 310;
+const SETTINGS_CLASS: &str = "openmodelicaup settings";
+
+thread_local! {
+    /// Whether the settings dialog closed with Save; None while it is open.
+    static SAVED: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+unsafe extern "system" fn settings_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_COMMAND => {
+            match (wparam & 0xffff) as i32 {
+                IDOK => SAVED.set(Some(true)),
+                IDCANCEL => SAVED.set(Some(false)),
+                id if id as usize == CHOOSE => choose_root(window),
+                _ => {}
+            }
+            0
+        }
+        WM_CLOSE => {
+            SAVED.set(Some(false));
+            0
+        }
+        _ => unsafe { DefWindowProcW(window, msg, wparam, lparam) },
+    }
+}
+
+fn window_text(w: HWND) -> String {
+    let mut buffer = vec![0u16; unsafe { GetWindowTextLengthW(w) } as usize + 1];
+    let n = unsafe { GetWindowTextW(w, buffer.as_mut_ptr(), buffer.len() as i32) };
+    String::from_utf16_lossy(&buffer[..n.max(0) as usize])
+}
+
+fn choose_root(dialog: HWND) {
+    let title = wide("Root directory");
+    let mut name = vec![0u16; MAX_PATH as usize];
+    let info = BROWSEINFOW {
+        hwndOwner: dialog,
+        pidlRoot: null_mut(),
+        pszDisplayName: name.as_mut_ptr(),
+        lpszTitle: title.as_ptr(),
+        ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+        lpfn: None,
+        lParam: 0,
+        iImage: 0,
+    };
+    unsafe {
+        let item = SHBrowseForFolderW(&info);
+        if item.is_null() {
+            return;
+        }
+        let mut path = vec![0u16; MAX_PATH as usize];
+        if SHGetPathFromIDListW(item, path.as_mut_ptr()) != 0 {
+            SetWindowTextW(GetDlgItem(dialog, EDITS as i32), path.as_ptr());
+        }
+        CoTaskMemFree(item.cast());
+    }
+}
+
+/// The values that the user saves in the settings dialog; the first field
+/// is a directory.
+fn settings_dialog(owner: HWND, fields: &[Field; 3]) -> Option<[String; 3]> {
+    let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let class = wide(SETTINGS_CLASS);
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(settings_proc),
+        hInstance: instance,
+        hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
+        hbrBackground: (COLOR_BTNFACE + 1) as isize as HBRUSH,
+        lpszClassName: class.as_ptr(),
+        ..unsafe { std::mem::zeroed() }
+    };
+    unsafe { RegisterClassExW(&wc) };
+    let px = |n: i32| n * dpi(owner) / 96;
+    let (width, height) = (px(600), px(280));
+    let mut frame = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe { GetWindowRect(owner, &mut frame) };
+    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    let dialog = unsafe {
+        CreateWindowExW(
+            WS_EX_DLGMODALFRAME,
+            class.as_ptr(),
+            wide("Settings").as_ptr(),
+            style,
+            frame.left + (frame.right - frame.left - width) / 2,
+            frame.top + (frame.bottom - frame.top - height) / 2,
+            width,
+            height,
+            owner,
+            null_mut(),
+            instance,
+            std::ptr::null(),
+        )
+    };
+    if dialog.is_null() {
+        return None;
+    }
+    let font = FONTS.get()[0];
+    let child = |class: &str, text: &str, style: u32, ex: u32, id: usize, rect: (i32, i32, i32, i32)| unsafe {
+        let w = CreateWindowExW(
+            ex,
+            wide(class).as_ptr(),
+            wide(text).as_ptr(),
+            WS_CHILD | WS_VISIBLE | style,
+            rect.0,
+            rect.1,
+            rect.2,
+            rect.3,
+            dialog,
+            id as HMENU,
+            instance,
+            std::ptr::null(),
+        );
+        send(w, WM_SETFONT, font as usize, 1);
+        w
+    };
+    let (margin, label, line, edit) = (px(12), px(110), px(20), px(24));
+    let inner = width - 2 * margin - px(16);
+    let (choose, field) = (px(90), inner - label - px(8));
+    let row = |y: i32, f: &Field, id: usize, w: i32| {
+        child("STATIC", f.name, SS_LEFT, 0, 0, (margin, y + px(3), label, line));
+        let value = if f.fixed.is_some() { &f.default } else { &f.value };
+        let style = WS_TABSTOP | ES_AUTOHSCROLL as u32;
+        let e = child(
+            "EDIT",
+            value,
+            style,
+            WS_EX_CLIENTEDGE,
+            id,
+            (margin + label + px(8), y, w, edit),
+        );
+        send(e, EM_SETCUEBANNER, 1, wide(&f.default).as_ptr() as isize);
+        if let Some(from) = f.fixed {
+            unsafe { EnableWindow(e, 0) };
+            let note = format!("Set by {from}, which decides before the settings file");
+            child(
+                "STATIC",
+                &note,
+                SS_LEFT,
+                0,
+                0,
+                (margin + label + px(8), y + edit + px(2), w, line),
+            );
+        }
+        e
+    };
+    let root_edit = row(margin, &fields[0], EDITS, field - choose - px(8));
+    let button_style = WS_TABSTOP | BS_PUSHBUTTON as u32;
+    let chooser = child(
+        "BUTTON",
+        "Choose…",
+        button_style,
+        0,
+        CHOOSE,
+        (margin + inner - choose, margin, choose, edit),
+    );
+    if fields[0].fixed.is_some() {
+        unsafe { EnableWindow(chooser, 0) };
+    }
+    let mut y = margin;
+    for (i, f) in fields.iter().enumerate().skip(1) {
+        y += edit + line + px(10);
+        row(y, f, EDITS + i, field);
+    }
+    let y = y + edit + line + px(10);
+    let note = "An empty field uses the default, which it shows in grey.";
+    child("STATIC", note, SS_LEFT, 0, 0, (margin, y, inner, line));
+    let (bw, bh) = (px(90), px(28));
+    let by = y + line + px(10);
+    child(
+        "BUTTON",
+        "Save",
+        WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+        0,
+        IDOK as usize,
+        (margin + inner - 2 * bw - px(8), by, bw, bh),
+    );
+    child(
+        "BUTTON",
+        "Cancel",
+        button_style,
+        0,
+        IDCANCEL as usize,
+        (margin + inner - bw, by, bw, bh),
+    );
+    SAVED.set(None);
+    unsafe {
+        EnableWindow(owner, 0);
+        ShowWindow(dialog, SW_SHOW);
+        SetFocus(root_edit);
+        let mut msg: MSG = std::mem::zeroed();
+        while SAVED.get().is_none() {
+            if GetMessageW(&mut msg, null_mut(), 0, 0) <= 0 {
+                PostQuitMessage(msg.wParam as i32);
+                SAVED.set(Some(false));
+                break;
+            }
+            if IsDialogMessageW(dialog, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+    let out = (SAVED.get() == Some(true))
+        .then(|| std::array::from_fn(|i| window_text(unsafe { GetDlgItem(dialog, (EDITS + i) as i32) })));
+    unsafe {
+        EnableWindow(owner, 1);
+        DestroyWindow(dialog);
+        SetForegroundWindow(owner);
+    }
+    out
+}
+
 fn clicked(c: &Controls, button: Button) {
+    if button == Button::Settings {
+        let Some(fields) = with_app(|app| app.settings()).flatten() else {
+            return;
+        };
+        if let Some(values) = settings_dialog(c.window, &fields) {
+            with_app(|app| app.save_settings(&values));
+        }
+        return;
+    }
     if button == Button::Remove {
         let Some(name) = with_app(|app| app.selected()).flatten() else {
             return;
@@ -566,9 +813,9 @@ fn close_own_console() -> bool {
     unsafe { GetConsoleProcessList(processes.as_mut_ptr(), 2) == 1 && FreeConsole() != 0 }
 }
 
-pub fn run(root: PathBuf, index: String) -> Result<()> {
+pub fn run(config: Config) -> Result<()> {
     let detached = close_own_console();
-    let result = show(root, index);
+    let result = show(config);
     if let Err(e) = &result
         && detached
     {
@@ -578,7 +825,7 @@ pub fn run(root: PathBuf, index: String) -> Result<()> {
     result
 }
 
-fn show(root: PathBuf, index: String) -> Result<()> {
+fn show(config: Config) -> Result<()> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let classes = INITCOMMONCONTROLSEX {
@@ -586,6 +833,7 @@ fn show(root: PathBuf, index: String) -> Result<()> {
             dwICC: ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS,
         };
         InitCommonControlsEx(&classes);
+        CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
     }
     let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
     let class = wide("openmodelicaup");
@@ -652,6 +900,13 @@ fn show(root: PathBuf, index: String) -> Result<()> {
         programs_label: child(stat.as_ptr(), "Programs", SS_LEFT, 0, 0),
         programs: child(listbox.as_ptr(), "", list_style, WS_EX_CLIENTEDGE, PROGRAMS),
         channel: child(stat.as_ptr(), "Channel and build", SS_LEFT, 0, 0),
+        cli: child(
+            button.as_ptr(),
+            "Command-line tools only",
+            tab | BS_AUTOCHECKBOX as u32,
+            0,
+            CLI,
+        ),
         channels: child(
             combobox.as_ptr(),
             "",
@@ -697,7 +952,7 @@ fn show(root: PathBuf, index: String) -> Result<()> {
     }
     layout(&controls);
     controls.set_progress(None);
-    App::install(Box::new(controls), root, index, wake);
+    App::install(Box::new(controls), config, wake);
     unsafe {
         ShowWindow(window, SW_SHOW);
         let mut msg: MSG = std::mem::zeroed();

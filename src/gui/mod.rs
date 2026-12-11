@@ -19,15 +19,107 @@ use crate::elf;
 use crate::manifest::Index;
 use crate::menu;
 use crate::report::Report;
-use crate::store::{Installed, Store};
+use crate::settings::Settings;
+use crate::store::{Installed, Kind, Store};
 
-pub fn run(root: PathBuf, index: String) -> Result<()> {
+/// The settings of the window: the options of the command line, which
+/// decide before the settings file, and the file.
+pub struct Config {
+    options: crate::Options,
+    path: Option<PathBuf>,
+    settings: Settings,
+    root: PathBuf,
+    index: String,
+    keep: usize,
+}
+
+impl Config {
+    pub fn new(options: crate::Options, path: Option<PathBuf>, settings: Settings) -> Result<Config> {
+        let (root, index) = (options.root(&settings)?.value, options.index(&settings)?.value);
+        let keep = options.keep(&settings)?.value;
+        Ok(Config {
+            options,
+            path,
+            settings,
+            root,
+            index,
+            keep,
+        })
+    }
+
+    /// The settings in the order of KEYS: root, index and keep.
+    fn fields(&self) -> Option<[Field; 3]> {
+        let (o, s, file) = (&self.options, &self.settings, Settings::default());
+        let root = Field {
+            name: "Root directory",
+            value: s.root.as_ref().map(|r| r.display().to_string()).unwrap_or_default(),
+            default: o.root(&file).ok()?.value.display().to_string(),
+            fixed: fixed(o.root(s).ok()?.from),
+        };
+        let index = Field {
+            name: "Channel index",
+            value: s.index.clone().unwrap_or_default(),
+            default: o.index(&file).ok()?.value,
+            fixed: fixed(o.index(s).ok()?.from),
+        };
+        let keep = Field {
+            name: "Versions to keep",
+            value: s.keep.map(|k| k.to_string()).unwrap_or_default(),
+            default: o.keep(&file).ok()?.value.to_string(),
+            fixed: fixed(o.keep(s).ok()?.from),
+        };
+        Some([root, index, keep])
+    }
+
+    /// The config with `values` (in the order of fields, empty for none)
+    /// written into the settings file, but not one that an option or an
+    /// environment variable sets; None when they do not change it.
+    fn save(&self, values: &[String; 3]) -> Result<Option<Config>> {
+        use anyhow::Context;
+        fn value(v: &str) -> Option<&str> {
+            Some(v.trim()).filter(|v| !v.is_empty())
+        }
+        let path =
+            (self.path.clone()).context("cannot find the user's settings directory; set OPENMODELICAUP_SETTINGS")?;
+        let mut s = self.settings.clone();
+        let fields = self.fields().context("cannot read the settings")?;
+        for ((key, field), v) in crate::settings::KEYS.iter().zip(&fields).zip(values) {
+            if field.fixed.is_none() {
+                s.set(key, value(v))?;
+            }
+        }
+        if s == self.settings {
+            return Ok(None);
+        }
+        s.save(&path)?;
+        Config::new(self.options.clone(), Some(path), s).map(Some)
+    }
+}
+
+/// The option or environment variable that sets a setting that came `from`
+/// it, instead of the settings file.
+fn fixed(from: &'static str) -> Option<&'static str> {
+    (from != "settings file" && from != "default").then_some(from)
+}
+
+/// A setting in the settings dialog.
+pub struct Field {
+    pub name: &'static str,
+    /// In the settings file; empty for none.
+    pub value: String,
+    /// What applies when the value is empty.
+    pub default: String,
+    /// The option or environment variable that decides instead of the file.
+    pub fixed: Option<&'static str>,
+}
+
+pub fn run(config: Config) -> Result<()> {
     #[cfg(all(unix, not(target_os = "macos")))]
-    return gtk::run(root, index);
+    return gtk::run(config);
     #[cfg(target_os = "macos")]
-    return mac::run(root, index);
+    return mac::run(config);
     #[cfg(windows)]
-    return win::run(root, index);
+    return win::run(config);
     #[allow(unreachable_code)]
     {
         anyhow::bail!("gui is not available on this system")
@@ -40,13 +132,17 @@ pub enum Button {
     Default,
     Remove,
     Start,
+    /// The front end opens the settings dialog, and gives the result to
+    /// App::save_settings.
+    Settings,
 }
 
-pub const BUTTONS: [(Button, &str); 4] = [
+pub const BUTTONS: [(Button, &str); 5] = [
     (Button::Install, "Install or update"),
     (Button::Default, "Make current"),
     (Button::Remove, "Remove"),
     (Button::Start, "Start"),
+    (Button::Settings, "Settings…"),
 ];
 
 pub const TITLE: &str = "openmodelicaup";
@@ -74,6 +170,9 @@ pub trait View {
     /// The builds of the selected channel, newest first; not to choose from
     /// when there is one.
     fn set_builds(&self, rows: &[(String, Mark)], selected: Option<usize>);
+    /// The check box for the builds without the GUI clients.
+    fn set_cli(&self, checked: bool, enabled: bool);
+    fn cli(&self) -> bool;
     fn selected_build(&self) -> Option<usize>;
     fn selected_version(&self) -> Option<usize>;
     fn selected_channel(&self) -> Option<usize>;
@@ -116,8 +215,7 @@ impl Report for Sink {
 
 pub struct App {
     view: Box<dyn View>,
-    root: PathBuf,
-    index: String,
+    config: Config,
     versions: Vec<Installed>,
     /// The version whose programs the view shows, and those programs.
     programs: Option<(String, Vec<menu::Entry>)>,
@@ -151,6 +249,10 @@ fn list(root: &Path, report: &dyn Report) -> Result<Vec<Installed>> {
 struct Channel {
     name: String,
     label: String,
+    /// Whether the channel has a build with the GUI clients that runs here,
+    /// and a build without them.
+    gui: bool,
+    cli: bool,
     /// The versions that the server keeps, newest first.
     builds: Vec<String>,
 }
@@ -178,6 +280,8 @@ fn channels(index: &Index) -> Vec<Channel> {
             Channel {
                 name: channel.to_owned(),
                 label,
+                gui: (builds.iter()).any(|(key, b)| !key.ends_with("-cli") && b.unmet(&system).is_empty()),
+                cli: builds.iter().any(|(key, _)| key.ends_with("-cli")),
                 builds: versions,
             }
         })
@@ -202,12 +306,11 @@ fn programs(home: &Path) -> Vec<menu::Entry> {
 impl App {
     /// Shows the app in `view`. `wake` makes the thread of the window call
     /// `wake_up` soon; other threads call it.
-    pub fn install(view: Box<dyn View>, root: PathBuf, index: String, wake: fn()) {
+    pub fn install(view: Box<dyn View>, config: Config, wake: fn()) {
         let (tx, rx) = channel();
         let mut app = App {
             view,
-            root,
-            index,
+            config,
             versions: Vec::new(),
             programs: None,
             channels: Vec::new(),
@@ -217,7 +320,7 @@ impl App {
             rx,
             wake,
         };
-        app.load();
+        app.load(String::new());
         APP.with(|a| *a.borrow_mut() = Some(app));
     }
 
@@ -228,8 +331,10 @@ impl App {
         }
     }
 
-    fn load(&mut self) {
-        let (sink, root, index) = (self.sink(), self.root.clone(), self.index.clone());
+    /// Lists the versions and reads the channels; `done` is the status after.
+    fn load(&mut self, done: String) {
+        let (sink, root, index) = (self.sink(), self.config.root.clone(), self.config.index.clone());
+        self.busy = true;
         self.view.set_status("Reading the channels…");
         self.buttons();
         std::thread::spawn(move || {
@@ -243,7 +348,7 @@ impl App {
             match index {
                 Ok(index) => {
                     sink.send(Msg::Channels(channels(&index), current));
-                    sink.send(Msg::Done(Ok(String::new())));
+                    sink.send(Msg::Done(Ok(done)));
                 }
                 Err(e) => sink.send(Msg::Done(Err(e))),
             }
@@ -255,7 +360,7 @@ impl App {
         self.busy = true;
         self.view.set_status(&what);
         self.buttons();
-        let (sink, root, index) = (self.sink(), self.root.clone(), self.index.clone());
+        let (sink, root, index) = (self.sink(), self.config.root.clone(), self.config.index.clone());
         std::thread::spawn(move || {
             let store = match Store::open(&root, &sink) {
                 Ok(store) => store,
@@ -277,6 +382,29 @@ impl App {
             .enable(Button::Default, idle && version.is_some_and(|v| !v.current));
         self.view.enable(Button::Remove, idle && version.is_some());
         self.view.enable(Button::Start, self.view.selected_program().is_some());
+        self.view.enable(Button::Settings, idle);
+    }
+
+    /// The settings for the settings dialog.
+    pub fn settings(&self) -> Option<[Field; 3]> {
+        self.config.fields()
+    }
+
+    /// Writes the values of the settings dialog into the settings file, and
+    /// lists the versions and the channels again.
+    pub fn save_settings(&mut self, values: &[String; 3]) {
+        let old = self.config.root.clone();
+        match self.config.save(values) {
+            Ok(None) => {}
+            Ok(Some(config)) => {
+                self.config = config;
+                self.load(match self.config.root != old && old.join("versions").is_dir() {
+                    true => format!("Saved the settings. The versions in {} stay there.", old.display()),
+                    false => "Saved the settings.".to_owned(),
+                });
+            }
+            Err(e) => self.view.set_status(&format!("{e:#}")),
+        }
     }
 
     /// The versions of `channel` that are installed.
@@ -310,6 +438,7 @@ impl App {
     /// Shows the builds of the selected channel, with `selected` (else the
     /// newest) selected.
     fn show_builds(&mut self, selected: Option<usize>) {
+        let before = self.builds_of;
         self.builds_of = self.view.selected_channel().filter(|&i| i < self.channels.len());
         let (builds, installed) = match self.builds_of {
             Some(i) => (&self.channels[i].builds[..], self.installed(&self.channels[i].name)),
@@ -323,6 +452,22 @@ impl App {
             .collect();
         let selected = selected.filter(|&b| b < rows.len()).or((!rows.is_empty()).then_some(0));
         self.view.set_builds(&rows, selected);
+        // The kind that is installed, unless the channel has only one, or the
+        // user chose for this channel.
+        let channel = self.builds_of.map(|i| &self.channels[i]);
+        let chosen = (before == self.builds_of).then(|| self.view.cli());
+        let installed: Vec<bool> = (self.versions.iter())
+            .filter(|v| channel.is_some_and(|c| c.name == v.channel))
+            .map(|v| v.cli)
+            .collect();
+        match channel {
+            Some(c) if c.gui && c.cli => {
+                let cli = chosen.unwrap_or(!installed.is_empty() && installed.iter().all(|&cli| cli));
+                self.view.set_cli(cli, true)
+            }
+            Some(c) => self.view.set_cli(!c.gui, false),
+            None => self.view.set_cli(false, false),
+        }
     }
 
     pub fn selection_changed(&mut self) {
@@ -360,14 +505,15 @@ impl App {
                     .and_then(|b| channel.builds.get(b))
                     .cloned();
                 let channel = channel.name.clone();
+                let (kind, keep) = (if self.view.cli() { Kind::Cli } else { Kind::Usual }, self.config.keep);
                 let what = match &older {
                     Some(version) => format!("Installing {channel} {version}…"),
                     None => format!("Installing {channel}…"),
                 };
                 self.spawn(what, move |store, index| {
                     let u = match &older {
-                        Some(version) => store.update_to(index, &channel, version, false, false)?,
-                        None => store.update(index, Some(&channel), false, 3, false)?,
+                        Some(version) => store.update_to(index, &channel, version, kind, false)?,
+                        None => store.update(index, Some(&channel), kind, keep, false)?,
                     };
                     Ok(match u.linked + u.fetched {
                         0 => format!("{} is up to date", u.name),
@@ -469,6 +615,56 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn saves_the_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let values = |root: &str, index: &str, keep: &str| [root.to_owned(), index.to_owned(), keep.to_owned()];
+        let options = crate::Options {
+            root: None,
+            index: None,
+            keep: None,
+        };
+        let config = super::Config::new(options, Some(path.clone()), Default::default()).unwrap();
+        let [root, index, keep] = config.fields().unwrap();
+        assert_eq!((root.value.as_str(), root.fixed), ("", None));
+        assert_eq!(index.default, crate::INDEX);
+        assert_eq!((keep.default.as_str(), config.keep), ("3", 3));
+        assert!(config.save(&values("", "", "")).unwrap().is_none());
+        assert!(config.save(&values("", "example.org", "")).is_err());
+        assert!(config.save(&values("", "", "many")).is_err());
+        let saved = (config.save(&values("relative", " https://example.org/channels.json ", "5")))
+            .unwrap()
+            .unwrap();
+        assert!(saved.root.is_absolute() && saved.root.ends_with("relative"));
+        assert_eq!(
+            (saved.index.as_str(), saved.keep),
+            ("https://example.org/channels.json", 5)
+        );
+        assert_eq!(crate::settings::Settings::load(Some(&path)).unwrap(), saved.settings);
+
+        let options = crate::Options {
+            root: None,
+            index: Some("https://other/channels.json".into()),
+            keep: Some(1),
+        };
+        let config = super::Config::new(options, Some(path.clone()), saved.settings.clone()).unwrap();
+        let [_, index, keep] = config.fields().unwrap();
+        assert_eq!(
+            (index.default.as_str(), index.fixed),
+            ("https://other/channels.json", Some("--index"))
+        );
+        assert_eq!((keep.fixed, config.keep), (Some("--keep"), 1));
+        let again = (config.save(&values("", "https://other/channels.json", "1")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (again.settings.index.as_deref(), again.settings.keep),
+            (Some("https://example.org/channels.json"), Some(5))
+        );
+        assert!(again.settings.root.is_none());
+    }
+
     #[test]
     fn orders_the_channels() {
         let build =

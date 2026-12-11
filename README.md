@@ -31,7 +31,8 @@ openmodelicaup channels latest    # the builds of channel latest that the server
 openmodelicaup update latest      # --cli for the build without GUI clients
 openmodelicaup update 1.27
 openmodelicaup update latest v2.0.0-dev-99-g2696ee5c4a   # an older build; deletes nothing
-openmodelicaup update             # the channel of the current version
+openmodelicaup update             # the channel of the current version, of the same kind
+openmodelicaup update --gui       # ... but with the GUI clients
 openmodelicaup list
 openmodelicaup default latest     # a channel, or one version from the list
 openmodelicaup default --unset    # back to the newest release
@@ -71,12 +72,14 @@ The root is `%LOCALAPPDATA%\Programs\OpenModelica` on Windows,
 versions and the channels. In it you can:
 
 - install the newest build of a channel, or an older build that the server
-  keeps, which deletes no version;
+  keeps, which deletes no version; with or without the GUI clients
+  ("Command-line tools only");
 - remove a version;
 - start the programs of a version (its menu entries, see below);
 - make a version current: the channel of the version when it is the newest
   of its channel, so that the updates of the channel follow, else the
-  version.
+  version;
+- change the settings (see below).
 
 A green check marks a channel whose newest build is installed, and an
 installed build; a yellow warning marks a channel with only older builds
@@ -123,13 +126,20 @@ or `$OPENMODELICAUP_SETTINGS`:
 ```json
 {
   "root": "D:\\Tools\\OpenModelica",
-  "index": "https://build.openmodelica.org/omc/builds/channels.json"
+  "index": "https://build.openmodelica.org/omc/builds/channels.json",
+  "keep": 3
 }
 ```
 
+`keep` is how many versions of a channel `update` keeps (3 without it).
+
 `--root` and `$OPENMODELICAUP_HOME` take priority over `root`, `--index` and
-`$OPENMODELICAUP_INDEX` over `index`. The versions below the old root stay
+`$OPENMODELICAUP_INDEX` over `index`, `--keep` over `keep`. The versions below the old root stay
 when the root changes.
+
+In the window, Settings… changes `root`, `index` and `keep`. An empty field removes
+the setting, and shows the default in grey. A setting that an option or an
+environment variable decides cannot be changed there.
 
 ## How a build gets installed
 

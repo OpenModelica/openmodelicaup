@@ -3,16 +3,19 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<String>,
+    /// The versions of a channel that update keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<usize>,
 }
 
-pub const KEYS: [&str; 2] = ["root", "index"];
+pub const KEYS: [&str; 3] = ["root", "index", "keep"];
 
 fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from)
@@ -88,6 +91,10 @@ impl Settings {
                 }
                 self.index = value.map(str::to_owned)
             }
+            "keep" => {
+                let number = |v: &str| v.parse().with_context(|| format!("keep must be a number: {v}"));
+                self.keep = value.map(number).transpose()?
+            }
             _ => bail!("unknown setting {key}; the settings are {}", KEYS.join(", ")),
         }
         Ok(())
@@ -107,6 +114,8 @@ mod tests {
         s.set("root", Some("rel")).unwrap();
         assert!(s.root.as_ref().unwrap().is_absolute());
         s.set("index", Some("https://example.org/channels.json")).unwrap();
+        s.set("keep", Some("5")).unwrap();
+        assert!(s.set("keep", Some("five")).is_err());
         s.save(&path).unwrap();
         assert_eq!(Settings::load(Some(&path)).unwrap(), s);
         s.set("index", None).unwrap();

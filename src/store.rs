@@ -59,6 +59,19 @@ fn same_files(state: &State, manifest: &Manifest) -> bool {
         && (manifest.files.iter()).all(|e| have.contains(&(e.path.as_str(), e.sha256.as_str(), e.exec)))
 }
 
+/// Which build of a channel update installs.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    /// The build with the GUI clients; without a channel, the kind of the
+    /// current version.
+    Usual,
+    /// The build without the GUI clients (--cli).
+    Cli,
+    /// The build with the GUI clients, also instead of a current version
+    /// without them (--gui).
+    Gui,
+}
+
 pub struct Updated {
     pub name: String,
     pub linked: usize,
@@ -70,6 +83,8 @@ pub struct Installed {
     pub name: String,
     pub channel: String,
     pub version: String,
+    /// Without the GUI clients.
+    pub cli: bool,
     pub home: PathBuf,
     pub current: bool,
 }
@@ -372,24 +387,24 @@ impl<'r> Store<'r> {
         Ok(())
     }
 
-    /// Installs the newest build of `channel`. Without a channel, follows the
-    /// current version (with `cli`, its CLI build).
-    /// With `force`, without checking the glibc and libstdc++ versions.
+    /// Installs the newest build of `channel` of `kind`. Without a channel,
+    /// follows the current version. With `force`, without checking the glibc
+    /// and libstdc++ versions.
     pub fn update(
         &self,
         index_url: &str,
         channel: Option<&str>,
-        cli: bool,
+        kind: Kind,
         keep: usize,
         force: bool,
     ) -> Result<Updated> {
-        self.get(index_url, channel, None, cli, Some(keep), force)
+        self.get(index_url, channel, None, kind, Some(keep), force)
     }
 
     /// Installs `version` of `channel`, the newest build or an older one that
     /// the server keeps, and deletes no version.
-    pub fn update_to(&self, index_url: &str, channel: &str, version: &str, cli: bool, force: bool) -> Result<Updated> {
-        self.get(index_url, Some(channel), Some(version), cli, None, force)
+    pub fn update_to(&self, index_url: &str, channel: &str, version: &str, kind: Kind, force: bool) -> Result<Updated> {
+        self.get(index_url, Some(channel), Some(version), kind, None, force)
     }
 
     fn get(
@@ -397,7 +412,7 @@ impl<'r> Store<'r> {
         index_url: &str,
         channel: Option<&str>,
         version: Option<&str>,
-        cli: bool,
+        kind: Kind,
         keep: Option<usize>,
         force: bool,
     ) -> Result<Updated> {
@@ -408,9 +423,10 @@ impl<'r> Store<'r> {
             .iter()
             .find(|(n, _)| Some(n) == current.as_ref())
             .map(|(_, s)| s);
+        let cli = kind == Kind::Cli;
         let (channel, cli) = match (channel, current) {
             (Some(c), _) => (c, cli),
-            (None, Some(s)) => (s.channel.as_str(), s.cli || cli),
+            (None, Some(s)) => (s.channel.as_str(), cli || (kind == Kind::Usual && s.cli)),
             (None, None) => ("latest", cli),
         };
         if channel.starts_with('.')
@@ -603,6 +619,7 @@ impl<'r> Store<'r> {
                 home: self.versions.join(&name),
                 current: current.as_ref() == Some(&name),
                 version: version_of(&name, &state),
+                cli: state.cli,
                 channel: state.channel,
                 name,
             })
@@ -867,7 +884,7 @@ mod tests {
         let index = format!("{}/channels.json", serve(served.clone()));
         let store = Store::open(root.path(), &Stderr).unwrap();
 
-        let u = store.update(&index, None, false, 2, false).unwrap();
+        let u = store.update(&index, None, Kind::Usual, 2, false).unwrap();
         assert_eq!((u.name.as_str(), u.linked, u.fetched), ("latest-v1", 0, 4));
         assert_eq!(tree(&store, &u.name), files(&v1));
 
@@ -878,17 +895,17 @@ mod tests {
             Item::File("lib/big", &big, false),
         ];
         publish(&served, "latest", &v2, "v2", "2000");
-        let u = store.update(&index, None, false, 2, false).unwrap();
+        let u = store.update(&index, None, Kind::Usual, 2, false).unwrap();
         assert_eq!((u.name.as_str(), u.linked, u.fetched), ("latest-v2", 3, 1));
         assert_eq!(tree(&store, &u.name), files(&v2));
         assert_eq!(tree(&store, "latest-v1"), files(&v1));
         assert_eq!(store.current().as_deref(), Some("latest-v2"));
 
-        let u = store.update(&index, None, false, 2, false).unwrap();
+        let u = store.update(&index, None, Kind::Usual, 2, false).unwrap();
         assert_eq!((u.name.as_str(), u.linked, u.fetched), ("latest-v2", 0, 0));
         // The index names the installed build: the manifest is not needed.
         let manifest = served.lock().unwrap().remove("latest.manifest.json").unwrap();
-        let u = store.update(&index, None, false, 2, false).unwrap();
+        let u = store.update(&index, None, Kind::Usual, 2, false).unwrap();
         assert_eq!((u.name.as_str(), u.linked, u.fetched), ("latest-v2", 0, 0));
         served.lock().unwrap().insert("latest.manifest.json".into(), manifest);
 
@@ -900,12 +917,12 @@ mod tests {
             Item::File("lib/big", &big, false),
         ];
         publish(&served, "latest", &v2b, "v2", "3000");
-        let u = store.update(&index, None, false, 2, false).unwrap();
+        let u = store.update(&index, None, Kind::Usual, 2, false).unwrap();
         assert_eq!((u.name.as_str(), u.linked, u.fetched), ("latest-v2-3000", 3, 1));
         assert_eq!(tree(&store, &u.name), files(&v2b));
         // The manifest made again for the same files names the same build.
         publish(&served, "latest", &v2b, "v2", "4000");
-        let u = store.update(&index, None, false, 2, false).unwrap();
+        let u = store.update(&index, None, Kind::Usual, 2, false).unwrap();
         assert_eq!((u.name.as_str(), u.linked, u.fetched), ("latest-v2-3000", 0, 0));
         let names: Vec<String> = store.installed().unwrap().into_iter().map(|(n, _)| n).collect();
         assert_eq!(names, ["latest-v2", "latest-v2-3000"]);
@@ -913,9 +930,9 @@ mod tests {
         store.set_default(Some("latest-v2")).unwrap();
         assert!(store.remove("latest-v2").is_err());
         store.remove("latest-v2-3000").unwrap();
-        assert!(store.update(&index, Some("../x"), false, 2, false).is_err());
+        assert!(store.update(&index, Some("../x"), Kind::Usual, 2, false).is_err());
         let error = store
-            .update(&index, Some("latest"), true, 2, false)
+            .update(&index, Some("latest"), Kind::Cli, 2, false)
             .err()
             .unwrap()
             .to_string();
@@ -976,9 +993,13 @@ mod tests {
         }
         let index = format!("{}/channels.json", serve(served.clone()));
         let store = Store::open(root.path(), &Stderr).unwrap();
-        let error = store.update(&index, None, false, 2, false).err().unwrap().to_string();
+        let error = store
+            .update(&index, None, Kind::Usual, 2, false)
+            .err()
+            .unwrap()
+            .to_string();
         assert!(error.contains("GLIBC 99.0") && error.contains("--force"), "{error}");
-        let u = store.update(&index, None, false, 2, true).unwrap();
+        let u = store.update(&index, None, Kind::Usual, 2, true).unwrap();
         assert_eq!(u.name, "latest-v1");
     }
 
@@ -1003,9 +1024,9 @@ mod tests {
         }
         let index = format!("{}/channels.json", serve(served.clone()));
         let store = Store::open(root.path(), &Stderr).unwrap();
-        store.update(&index, Some("latest"), false, 1, false).unwrap();
+        store.update(&index, Some("latest"), Kind::Usual, 1, false).unwrap();
         let u = store
-            .update_to(&index, "latest", "2.0.0-dev-1-gabc", false, false)
+            .update_to(&index, "latest", "2.0.0-dev-1-gabc", Kind::Usual, false)
             .unwrap();
         assert_eq!(u.name, "latest-v2.0.0-dev-1-gabc");
         assert_eq!(
@@ -1016,10 +1037,44 @@ mod tests {
         assert_eq!(names, ["latest-v2.0.0-dev-1-gabc", "latest-v2.0.0-dev-2-gdef"]);
         assert_eq!(store.current().unwrap(), "latest-v2.0.0-dev-2-gdef");
         let error = store
-            .update_to(&index, "latest", "v2.0.0-dev-3-g123", false, false)
+            .update_to(&index, "latest", "v2.0.0-dev-3-g123", Kind::Usual, false)
             .err()
             .unwrap();
         assert!(error.to_string().contains("has no build"), "{error}");
+    }
+
+    #[test]
+    fn switches_to_the_gui_build() {
+        let root = tempfile::tempdir().unwrap();
+        let served = Files::default();
+        let omc = Item::File("bin/omc", b"omc", true);
+        publish(&served, "cli", std::slice::from_ref(&omc), "v1.27.2", "1000");
+        publish(
+            &served,
+            "gui",
+            &[omc, Item::File("bin/OMEdit", b"OMEdit", true)],
+            "v1.27.2",
+            "1000",
+        );
+        let platform = crate::platforms().pop().unwrap();
+        {
+            let mut files = served.lock().unwrap();
+            let index: serde_json::Value = serde_json::from_slice(&files["channels.json"]).unwrap();
+            let mut builds = serde_json::Map::new();
+            builds.insert(platform.clone(), index["channels"]["gui"][&platform].clone());
+            builds.insert(format!("{platform}-cli"), index["channels"]["cli"][&platform].clone());
+            let index = serde_json::json!({"format": 2, "channels": {"1.27": builds}});
+            files.insert("channels.json".into(), serde_json::to_vec(&index).unwrap());
+        }
+        let index = format!("{}/channels.json", serve(served.clone()));
+        let store = Store::open(root.path(), &Stderr).unwrap();
+        let name = |kind| store.update(&index, None, kind, 2, false).unwrap().name;
+        assert_eq!(
+            store.update(&index, Some("1.27"), Kind::Cli, 2, false).unwrap().name,
+            "1.27-cli-v1.27.2"
+        );
+        assert_eq!(name(Kind::Usual), "1.27-cli-v1.27.2");
+        assert_eq!(name(Kind::Gui), "1.27-v1.27.2");
     }
 
     #[test]
@@ -1042,9 +1097,9 @@ mod tests {
         }
         let index = format!("{}/channels.json", serve(served.clone()));
         let store = Store::open(root.path(), &Stderr).unwrap();
-        let u = store.update(&index, Some("1.27"), false, 2, false).unwrap();
+        let u = store.update(&index, Some("1.27"), Kind::Usual, 2, false).unwrap();
         assert_eq!(u.name, "1.27-cli-v1.27.2");
-        let u = store.update(&index, None, false, 2, false).unwrap();
+        let u = store.update(&index, None, Kind::Usual, 2, false).unwrap();
         assert_eq!((u.name.as_str(), u.fetched), ("1.27-cli-v1.27.2", 0));
     }
 
@@ -1064,7 +1119,7 @@ mod tests {
         publish(&served, "latest", &items, "v1", "1000");
         let index = format!("{}/channels.json", serve(served.clone()));
         let store = Store::open(root.path(), &Stderr).unwrap();
-        store.update(&index, None, false, 2, false).unwrap();
+        store.update(&index, None, Kind::Usual, 2, false).unwrap();
         let current = root.path().join("current");
         assert_eq!(
             fs::read_link(current.join("lib/libx.so")).unwrap(),
@@ -1078,7 +1133,7 @@ mod tests {
         assert_eq!((mode("bin/omc"), mode("lib/libx.so.1")), (0o111, 0));
 
         publish(&served, "latest", &items, "v2", "2000");
-        let u = store.update(&index, None, false, 2, false).unwrap();
+        let u = store.update(&index, None, Kind::Usual, 2, false).unwrap();
         assert_eq!((u.linked, u.fetched), (3, 0));
         assert_eq!(
             fs::read_link(current.join("lib/libx.so")).unwrap(),
@@ -1145,13 +1200,13 @@ mod tests {
         fs::create_dir_all(root.path().join("bin")).unwrap();
         fs::write(root.path().join("bin").join("mine"), "#!/bin/sh\n# mine\n").unwrap();
 
-        store.update(&index, None, false, 2, false).unwrap();
+        store.update(&index, None, Kind::Usual, 2, false).unwrap();
         assert_eq!(launchers(root.path()), ["mine", "omc", "omc-latest"]);
         assert_eq!(run(root.path(), "omc"), home("latest-v2.0.0-dev-1-gabc"));
 
         let items = [Item::File(&omc, script, true), Item::File(&oms, script, true)];
         publish(&served, "1.27", &items, "v1.27.2", "2000");
-        store.update(&index, Some("1.27"), false, 2, false).unwrap();
+        store.update(&index, Some("1.27"), Kind::Usual, 2, false).unwrap();
         assert_eq!(
             launchers(root.path()),
             [
@@ -1211,7 +1266,7 @@ mod tests {
         let store = Store::open(root.path(), &Stderr).unwrap();
         let update = |channel: &str, version: &str, created: &str| {
             publish(&served, channel, &items, version, created);
-            store.update(&index, Some(channel), false, 2, false).unwrap();
+            store.update(&index, Some(channel), Kind::Usual, 2, false).unwrap();
             store.current().unwrap()
         };
         // The newest release, whatever was installed last.
