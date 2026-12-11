@@ -51,6 +51,16 @@ pub const BUTTONS: [(Button, &str); 4] = [
 
 pub const TITLE: &str = "openmodelicaup";
 
+/// The sign before a channel or a build: a green check for a channel whose
+/// newest build is installed and for an installed build, a yellow warning
+/// for a channel with only older builds installed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Mark {
+    None,
+    Check,
+    Warning,
+}
+
 /// The widgets of a front end.
 pub trait View {
     /// The line in bold above the versions.
@@ -60,7 +70,11 @@ pub trait View {
     /// The programs of the selected version, with their icons.
     fn set_programs(&self, programs: &[menu::Entry]);
     fn selected_program(&self) -> Option<usize>;
-    fn set_channels(&self, rows: &[String], selected: Option<usize>);
+    fn set_channels(&self, rows: &[(String, Mark)], selected: Option<usize>);
+    /// The builds of the selected channel, newest first; not to choose from
+    /// when there is one.
+    fn set_builds(&self, rows: &[(String, Mark)], selected: Option<usize>);
+    fn selected_build(&self) -> Option<usize>;
     fn selected_version(&self) -> Option<usize>;
     fn selected_channel(&self) -> Option<usize>;
     fn enable(&self, button: Button, on: bool);
@@ -73,7 +87,7 @@ enum Msg {
     Note(String),
     Progress(u64, u64),
     Versions(Result<Vec<Installed>>),
-    Channels(Vec<(String, String)>, Option<String>),
+    Channels(Vec<Channel>, Option<String>),
     Done(Result<String>),
 }
 
@@ -107,7 +121,9 @@ pub struct App {
     versions: Vec<Installed>,
     /// The version whose programs the view shows, and those programs.
     programs: Option<(String, Vec<menu::Entry>)>,
-    channels: Vec<String>,
+    channels: Vec<Channel>,
+    /// The channel whose builds the view shows.
+    builds_of: Option<usize>,
     busy: bool,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -132,25 +148,41 @@ fn list(root: &Path, report: &dyn Report) -> Result<Vec<Installed>> {
     Store::open(root, report)?.list()
 }
 
-/// The channels with a build for this computer, newest first, and their
-/// labels. A channel whose builds do not run here says what they need.
-fn channels(index: &Index) -> Vec<(String, String)> {
+struct Channel {
+    name: String,
+    label: String,
+    /// The versions that the server keeps, newest first.
+    builds: Vec<String>,
+}
+
+/// The channels with a build for this computer, newest first. A channel
+/// whose builds do not run here says what they need.
+fn channels(index: &Index) -> Vec<Channel> {
     let system = elf::system();
-    let mut out: Vec<(String, String)> = (crate::builds_here(index).into_iter())
+    let mut out: Vec<Channel> = (crate::builds_here(index).into_iter())
         .map(|(channel, builds)| {
-            let version = &builds[0].1.version;
             let label = match builds.iter().all(|(_, b)| !b.unmet(&system).is_empty()) {
                 true => {
                     let needs = builds[0].1.unmet(&system);
                     let needs: Vec<String> = needs.iter().map(|(prefix, v)| format!("{prefix} {v}")).collect();
-                    format!("{channel}: {version} (needs {})", needs.join(", "))
+                    format!("{channel} (needs {})", needs.join(", "))
                 }
-                false => format!("{channel}: {version}"),
+                false => channel.to_owned(),
             };
-            (channel.to_owned(), label)
+            let mut versions: Vec<String> = (builds.iter())
+                .flat_map(|(_, b)| std::iter::once(*b).chain(&b.older))
+                .map(|b| b.version.clone())
+                .collect();
+            versions.sort_by_cached_key(|v| std::cmp::Reverse(crate::store::Version::parse(v)));
+            versions.dedup();
+            Channel {
+                name: channel.to_owned(),
+                label,
+                builds: versions,
+            }
         })
         .collect();
-    out.sort_by_cached_key(|(channel, _)| release(channel).map(std::cmp::Reverse));
+    out.sort_by_cached_key(|c| release(&c.name).map(std::cmp::Reverse));
     out
 }
 
@@ -179,6 +211,7 @@ impl App {
             versions: Vec::new(),
             programs: None,
             channels: Vec::new(),
+            builds_of: None,
             busy: true,
             tx,
             rx,
@@ -246,7 +279,56 @@ impl App {
         self.view.enable(Button::Start, self.view.selected_program().is_some());
     }
 
+    /// The versions of `channel` that are installed.
+    fn installed(&self, channel: &str) -> Vec<String> {
+        (self.versions.iter())
+            .filter(|v| v.channel == channel)
+            .map(|v| v.version.clone())
+            .collect()
+    }
+
+    /// Shows the channels with their marks, with `selected` selected.
+    fn show_channels(&mut self, selected: Option<usize>) {
+        let build = (self.view.selected_channel() == selected)
+            .then(|| self.view.selected_build())
+            .flatten();
+        let rows: Vec<(String, Mark)> = (self.channels.iter())
+            .map(|c| {
+                let installed = self.installed(&c.name);
+                let mark = match c.builds.first() {
+                    Some(newest) if installed.contains(newest) => Mark::Check,
+                    _ if !installed.is_empty() => Mark::Warning,
+                    _ => Mark::None,
+                };
+                (c.label.clone(), mark)
+            })
+            .collect();
+        self.view.set_channels(&rows, selected);
+        self.show_builds(build);
+    }
+
+    /// Shows the builds of the selected channel, with `selected` (else the
+    /// newest) selected.
+    fn show_builds(&mut self, selected: Option<usize>) {
+        self.builds_of = self.view.selected_channel().filter(|&i| i < self.channels.len());
+        let (builds, installed) = match self.builds_of {
+            Some(i) => (&self.channels[i].builds[..], self.installed(&self.channels[i].name)),
+            None => (&[][..], Vec::new()),
+        };
+        let rows: Vec<(String, Mark)> = (builds.iter().enumerate())
+            .map(|(i, v)| {
+                let label = if i == 0 { format!("{v} (newest)") } else { v.clone() };
+                (label, if installed.contains(v) { Mark::Check } else { Mark::None })
+            })
+            .collect();
+        let selected = selected.filter(|&b| b < rows.len()).or((!rows.is_empty()).then_some(0));
+        self.view.set_builds(&rows, selected);
+    }
+
     pub fn selection_changed(&mut self) {
+        if self.view.selected_channel().filter(|&i| i < self.channels.len()) != self.builds_of {
+            self.show_builds(None);
+        }
         let version = self.view.selected_version().and_then(|i| self.versions.get(i));
         if self.programs.as_ref().map(|p| &p.0) != version.map(|v| &v.name) {
             self.programs = version.map(|v| (v.name.clone(), programs(&v.home)));
@@ -270,11 +352,23 @@ impl App {
             .map(|v| (v.name.clone(), v.channel.clone(), v.home.clone()));
         match (button, version) {
             (Button::Install, _) => {
-                let Some(channel) = self.view.selected_channel().and_then(|i| self.channels.get(i)).cloned() else {
+                let Some(channel) = self.view.selected_channel().and_then(|i| self.channels.get(i)) else {
                     return;
                 };
-                self.spawn(format!("Installing {channel}…"), move |store, index| {
-                    let u = store.update(index, Some(&channel), false, 3, false)?;
+                let older = (self.view.selected_build())
+                    .filter(|&b| b > 0)
+                    .and_then(|b| channel.builds.get(b))
+                    .cloned();
+                let channel = channel.name.clone();
+                let what = match &older {
+                    Some(version) => format!("Installing {channel} {version}…"),
+                    None => format!("Installing {channel}…"),
+                };
+                self.spawn(what, move |store, index| {
+                    let u = match &older {
+                        Some(version) => store.update_to(index, &channel, version, false, false)?,
+                        None => store.update(index, Some(&channel), false, 3, false)?,
+                    };
                     Ok(match u.linked + u.fetched {
                         0 => format!("{} is up to date", u.name),
                         _ => format!("Installed {}", u.name),
@@ -344,21 +438,20 @@ impl App {
                     self.programs = None;
                     self.view.set_programs(&[]);
                     self.view.set_versions(&rows, current, selected);
+                    self.show_channels(self.view.selected_channel());
                     self.selection_changed();
                 }
                 Msg::Versions(Err(e)) => self.view.set_status(&format!("{e:#}")),
                 Msg::Channels(channels, current) => {
                     let selected = (channels.iter())
-                        .position(|(c, _)| Some(c) == current.as_ref())
+                        .position(|c| Some(&c.name) == current.as_ref())
                         .or_else(|| {
-                            channels
-                                .iter()
-                                .position(|(c, l)| release(c).is_some() && !l.contains("(needs"))
+                            (channels.iter()).position(|c| release(&c.name).is_some() && !c.label.contains("(needs"))
                         })
                         .or((!channels.is_empty()).then_some(0));
-                    let labels: Vec<String> = channels.iter().map(|(_, l)| l.clone()).collect();
-                    self.channels = channels.into_iter().map(|(c, _)| c).collect();
-                    self.view.set_channels(&labels, selected);
+                    self.channels = channels;
+                    self.show_channels(selected);
+                    self.selection_changed();
                 }
                 Msg::Done(done) => {
                     self.busy = false;
@@ -378,19 +471,31 @@ impl App {
 mod tests {
     #[test]
     fn orders_the_channels() {
-        let build = |version: &str| format!(r#"{{"manifest":"m","sha256":"s","version":"{version}"}}"#);
+        let build =
+            |version: &str, older: &str| format!(r#"{{"manifest":"m","sha256":"s","version":"{version}"{older}}}"#);
+        let older = format!(
+            r#","older":[{},{}]"#,
+            build("v2.0.0-dev-5-gb", ""),
+            build("v2.0.0-dev-1-ga", "")
+        );
         let platform = crate::platforms().remove(0);
         let index = format!(
-            r#"{{"format":2,"channels":{{"1.9":{{"{platform}":{}}},"1.27":{{"{platform}-cli":{}}},"latest":{{"{platform}":{}}},"other":{{"x":{}}}}}}}"#,
-            build("v1.9.6"),
-            build("v1.27.2"),
-            build("v2.0.0-dev-1-gabc"),
-            build("v0")
+            r#"{{"format":2,"channels":{{"1.9":{{"{platform}":{}}},"1.27":{{"{platform}-cli":{}}},"latest":{{"{platform}":{},"{platform}-cli":{}}},"other":{{"x":{}}}}}}}"#,
+            build("v1.9.6", ""),
+            build("v1.27.2", ""),
+            build("v2.0.0-dev-9-gc", &older),
+            build("v2.0.0-dev-9-gc", ""),
+            build("v0", "")
         );
         let index = crate::Index::parse(index.as_bytes()).unwrap();
         let channels = super::channels(&index);
-        let names: Vec<&str> = channels.iter().map(|(c, _)| c.as_str()).collect();
+        let names: Vec<&str> = channels.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["latest", "1.27", "1.9"]);
-        assert_eq!(channels[1].1, "1.27: v1.27.2");
+        assert_eq!(channels[1].label, "1.27");
+        assert_eq!(
+            channels[0].builds,
+            ["v2.0.0-dev-9-gc", "v2.0.0-dev-5-gb", "v2.0.0-dev-1-ga"]
+        );
+        assert_eq!(channels[1].builds, ["v1.27.2"]);
     }
 }
