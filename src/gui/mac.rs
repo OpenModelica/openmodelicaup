@@ -7,21 +7,56 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSAutoresizingMaskOptions, NSBackingStoreType, NSBorderType, NSButton, NSControl, NSControlTextEditingDelegate,
-    NSMenu, NSMenuItem, NSPopUpButton, NSProgressIndicator, NSScrollView, NSTableColumn, NSTableView,
-    NSTableViewDataSource, NSTableViewDelegate, NSTextField, NSView, NSWindow, NSWindowStyleMask,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSBorderType, NSButton, NSColor, NSControl,
+    NSControlTextEditingDelegate, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSImageCell,
+    NSImageScaling, NSMenu, NSMenuItem, NSPopUpButton, NSProgressIndicator, NSScrollView, NSTableColumn, NSTableView,
+    NSTableViewDataSource, NSTableViewDelegate, NSTextField, NSView, NSWindow, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
-    NSIndexSet, NSInteger, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+    NSIndexSet, NSInteger, NSMutableAttributedString, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRange,
+    NSRect, NSSize, NSString,
 };
 
 use super::{App, BUTTONS, Button, TITLE, View, with_app};
 
+/// The rows of the table of the versions (tag 0) and of the programs (tag 1),
+/// and the icons of the programs.
 #[derive(Default)]
-struct Rows(RefCell<Vec<Retained<NSString>>>);
+struct Rows {
+    text: [RefCell<Vec<Retained<AnyObject>>>; 2],
+    icons: RefCell<Vec<Retained<NSImage>>>,
+}
+
+impl Rows {
+    fn of(&self, table: &NSTableView) -> &RefCell<Vec<Retained<AnyObject>>> {
+        &self.text[usize::from(table.tag() == 1)]
+    }
+}
+
+/// `name` after a star, which is yellow and the name bold for the current
+/// version, and clear for the others.
+fn version_row(name: &str, current: bool) -> Retained<AnyObject> {
+    let text = NSMutableAttributedString::initWithString(
+        NSMutableAttributedString::alloc(),
+        &NSString::from_str(&format!("★ {name}")),
+    );
+    let color = if current {
+        NSColor::systemYellowColor()
+    } else {
+        NSColor::clearColor()
+    };
+    unsafe {
+        text.addAttribute_value_range(NSForegroundColorAttributeName, &color, NSRange::new(0, 1));
+        if current {
+            let bold = NSFont::boldSystemFontOfSize(13.0);
+            text.addAttribute_value_range(NSFontAttributeName, &bold, NSRange::new(2, name.encode_utf16().count()));
+        }
+    }
+    Retained::into_super(Retained::into_super(Retained::into_super(text)))
+}
 
 define_class!(
     // SAFETY: NSObject has no subclassing requirements and Delegate has no Drop.
@@ -42,15 +77,19 @@ define_class!(
 
     unsafe impl NSTableViewDataSource for Delegate {
         #[unsafe(method(numberOfRowsInTableView:))]
-        fn rows(&self, _table: &NSTableView) -> NSInteger {
-            self.ivars().0.borrow().len() as NSInteger
+        fn rows(&self, table: &NSTableView) -> NSInteger {
+            self.ivars().of(table).borrow().len() as NSInteger
         }
 
         #[unsafe(method_id(tableView:objectValueForTableColumn:row:))]
-        fn value(&self, _table: &NSTableView, _column: Option<&NSTableColumn>, row: NSInteger) -> Option<Retained<AnyObject>> {
-            let rows = self.ivars().0.borrow();
-            let row = usize::try_from(row).ok().and_then(|i| rows.get(i));
-            row.map(|r| Retained::into_super(Retained::into_super(r.clone())))
+        fn value(&self, table: &NSTableView, column: Option<&NSTableColumn>, row: NSInteger) -> Option<Retained<AnyObject>> {
+            let row = usize::try_from(row).unwrap_or(usize::MAX);
+            if column.is_some_and(|c| c.identifier().to_string() == "icon") {
+                let icons = self.ivars().icons.borrow();
+                icons.get(row).map(|i| Retained::into_super(Retained::into_super(i.clone())))
+            } else {
+                self.ivars().of(table).borrow().get(row).cloned()
+            }
         }
     }
 
@@ -75,6 +114,11 @@ define_class!(
         fn changed(&self, _sender: &AnyObject) {
             with_app(App::selection_changed);
         }
+
+        #[unsafe(method(start:))]
+        fn start(&self, _sender: &AnyObject) {
+            with_app(|app| app.clicked(Button::Start));
+        }
     }
 );
 
@@ -87,23 +131,53 @@ impl Delegate {
 
 struct Mac {
     delegate: Retained<Delegate>,
+    current: Retained<NSTextField>,
     table: Retained<NSTableView>,
+    programs: Retained<NSTableView>,
     channels: Retained<NSPopUpButton>,
     buttons: Vec<Retained<NSButton>>,
     progress: Retained<NSProgressIndicator>,
     status: Retained<NSTextField>,
 }
 
-impl View for Mac {
-    fn set_versions(&self, rows: &[String], selected: Option<usize>) {
-        *self.delegate.ivars().0.borrow_mut() = rows.iter().map(|r| NSString::from_str(r)).collect();
-        self.table.reloadData();
+impl Mac {
+    fn fill(&self, table: &NSTableView, rows: Vec<Retained<AnyObject>>, selected: Option<usize>) {
+        *self.delegate.ivars().of(table).borrow_mut() = rows;
+        table.reloadData();
         match selected {
-            Some(i) => self
-                .table
-                .selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(i), false),
-            None => unsafe { self.table.deselectAll(None) },
+            Some(i) => table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(i), false),
+            None => unsafe { table.deselectAll(None) },
         }
+    }
+}
+
+impl View for Mac {
+    fn set_current(&self, text: &str) {
+        self.current.setStringValue(&NSString::from_str(text));
+    }
+
+    fn set_versions(&self, rows: &[String], current: Option<usize>, selected: Option<usize>) {
+        let rows = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| version_row(r, current == Some(i)))
+            .collect();
+        self.fill(&self.table, rows, selected);
+    }
+
+    fn set_programs(&self, programs: &[crate::menu::Entry]) {
+        let workspace = NSWorkspace::sharedWorkspace();
+        *self.delegate.ivars().icons.borrow_mut() = (programs.iter())
+            .map(|p| workspace.iconForFile(&NSString::from_str(&p.program.to_string_lossy())))
+            .collect();
+        let rows = (programs.iter())
+            .map(|p| Retained::into_super(Retained::into_super(NSString::from_str(&p.name))))
+            .collect();
+        self.fill(&self.programs, rows, None);
+    }
+
+    fn selected_program(&self) -> Option<usize> {
+        usize::try_from(self.programs.selectedRow()).ok()
     }
 
     fn set_channels(&self, rows: &[String], selected: Option<usize>) {
@@ -203,7 +277,7 @@ pub fn run(root: PathBuf, index: String) -> Result<()> {
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     menu(&app, mtm);
 
-    let (width, height) = (560.0, 460.0);
+    let (width, height) = (640.0, 480.0);
     let style = NSWindowStyleMask::Titled
         | NSWindowStyleMask::Closable
         | NSWindowStyleMask::Miniaturizable
@@ -219,7 +293,7 @@ pub fn run(root: PathBuf, index: String) -> Result<()> {
     };
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&NSString::from_str(TITLE));
-    window.setContentMinSize(NSSize::new(480.0, 400.0));
+    window.setContentMinSize(NSSize::new(560.0, 420.0));
     let content = window.contentView().context("the window has no content view")?;
     let add = |view: &NSView, frame: NSRect, mask: NSAutoresizingMaskOptions| {
         view.setFrame(frame);
@@ -231,31 +305,58 @@ pub fn run(root: PathBuf, index: String) -> Result<()> {
     let top = NSAutoresizingMaskOptions::ViewMinYMargin;
     let inner = width - 24.0;
 
+    let (right, tall) = (180.0, NSAutoresizingMaskOptions::ViewHeightSizable);
+    let (left, x2, after) = (
+        inner - right - 12.0,
+        width - 12.0 - right,
+        NSAutoresizingMaskOptions::ViewMinXMargin,
+    );
+    let current = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+    current.setFont(Some(&NSFont::boldSystemFontOfSize(15.0)));
+    add(&current, rect(12.0, height - 36.0, inner, 22.0), wide | top);
     let label = NSTextField::labelWithString(&NSString::from_str("Installed versions"), mtm);
-    add(&label, rect(12.0, height - 30.0, inner, 18.0), wide | top);
-    let table = NSTableView::new(mtm);
-    let column = NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), &NSString::from_str("version"));
-    column.setResizingMask(objc2_app_kit::NSTableColumnResizingOptions::AutoresizingMask);
-    table.addTableColumn(&column);
-    table.setHeaderView(None);
-    table.setColumnAutoresizingStyle(
-        objc2_app_kit::NSTableViewColumnAutoresizingStyle::FirstColumnOnlyAutoresizingStyle,
-    );
-    unsafe {
-        table.setDataSource(Some(ProtocolObject::from_ref(&*delegate)));
-        table.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-    }
-    let scroll = NSScrollView::new(mtm);
-    scroll.setDocumentView(Some(&table));
-    scroll.setHasVerticalScroller(true);
-    scroll.setBorderType(NSBorderType::BezelBorder);
-    add(
-        &scroll,
-        rect(12.0, 176.0, inner, height - 176.0 - 36.0),
-        wide | NSAutoresizingMaskOptions::ViewHeightSizable,
-    );
-
+    add(&label, rect(12.0, height - 64.0, left, 18.0), wide | top);
+    let label = NSTextField::labelWithString(&NSString::from_str("Programs"), mtm);
+    add(&label, rect(x2, height - 64.0, right, 18.0), after | top);
     let target: &AnyObject = &delegate;
+    let list = |tag: NSInteger, x: f64, w: f64, mask: NSAutoresizingMaskOptions| {
+        let table = NSTableView::new(mtm);
+        if tag == 1 {
+            let icons = NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), &NSString::from_str("icon"));
+            icons.setWidth(24.0);
+            icons.setResizingMask(objc2_app_kit::NSTableColumnResizingOptions::NoResizing);
+            let cell = NSImageCell::new(mtm);
+            cell.setImageScaling(NSImageScaling::ScaleProportionallyDown);
+            unsafe { icons.setDataCell(&cell) };
+            table.addTableColumn(&icons);
+        }
+        let column = NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), &NSString::from_str("name"));
+        column.setResizingMask(objc2_app_kit::NSTableColumnResizingOptions::AutoresizingMask);
+        table.addTableColumn(&column);
+        table.setHeaderView(None);
+        table.setRowHeight(24.0);
+        table.setColumnAutoresizingStyle(
+            objc2_app_kit::NSTableViewColumnAutoresizingStyle::LastColumnOnlyAutoresizingStyle,
+        );
+        table.setTag(tag);
+        unsafe {
+            table.setDataSource(Some(ProtocolObject::from_ref(&*delegate)));
+            table.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        }
+        let scroll = NSScrollView::new(mtm);
+        scroll.setDocumentView(Some(&table));
+        scroll.setHasVerticalScroller(true);
+        scroll.setBorderType(NSBorderType::BezelBorder);
+        add(&scroll, rect(x, 176.0, w, height - 176.0 - 68.0), mask | tall);
+        table
+    };
+    let table = list(0, 12.0, left, wide);
+    let programs = list(1, x2, right, after);
+    unsafe {
+        programs.setTarget(Some(target));
+        programs.setDoubleAction(Some(sel!(start:)));
+    }
+
     let buttons: Vec<Retained<NSButton>> = (BUTTONS.iter().enumerate())
         .map(|(i, (_, title))| {
             let b = unsafe {
@@ -270,9 +371,9 @@ pub fn run(root: PathBuf, index: String) -> Result<()> {
             b
         })
         .collect();
-    for (i, b) in buttons[1..].iter().enumerate() {
-        add(b, rect(8.0 + 136.0 * i as f64, 138.0, 136.0, 32.0), bottom);
-    }
+    add(&buttons[1], rect(8.0, 138.0, 136.0, 32.0), bottom);
+    add(&buttons[2], rect(144.0, 138.0, 136.0, 32.0), bottom);
+    add(&buttons[3], rect(x2 - 4.0, 138.0, right + 8.0, 32.0), after | bottom);
     let label = NSTextField::labelWithString(&NSString::from_str("Channel"), mtm);
     add(&label, rect(12.0, 112.0, inner, 18.0), wide | bottom);
     let channels = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), rect(0.0, 0.0, 0.0, 0.0), false);
@@ -297,7 +398,9 @@ pub fn run(root: PathBuf, index: String) -> Result<()> {
 
     let view = Mac {
         delegate: delegate.clone(),
+        current,
         table,
+        programs,
         channels,
         buttons,
         progress,

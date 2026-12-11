@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 use crate::elf;
 use crate::fetch::{self, Job};
 use crate::manifest::{Build, Index, Manifest, join_url};
+use crate::menu;
 use crate::report::Report;
 use crate::sys;
 
@@ -77,6 +78,8 @@ pub struct Store<'r> {
     versions: PathBuf,
     _lock: File,
     report: &'r dyn Report,
+    /// Where the menu entries of the current version go.
+    menu: Option<PathBuf>,
 }
 
 /// A version as `git describe` gives it, in the order of SemVer and then of the
@@ -261,6 +264,7 @@ impl<'r> Store<'r> {
             versions,
             _lock: lock,
             report,
+            menu: if cfg!(test) { None } else { menu::dir() },
         })
     }
 
@@ -665,11 +669,24 @@ impl<'r> Store<'r> {
         self.launchers()
     }
 
+    fn menu_entries(&self) {
+        let Some(dir) = &self.menu else { return };
+        let current = self.current().map(|c| self.versions.join(c));
+        let entries = current.as_deref().map(menu::entries).unwrap_or_default();
+        if let Err(e) = menu::install(dir, &entries, &self.root) {
+            let dir = dir.display();
+            self.report
+                .note(&format!("warning: cannot write the menu entries in {dir}: {e}"));
+        }
+    }
+
     /// Writes a launcher in bin/ for each program in the bin/ of the versions:
     /// <program>-<channel> runs the newest version of the channel that has the
     /// program, <program> the current version. Deletes the launchers that
-    /// nothing needs any more; leaves the other files.
+    /// nothing needs any more; leaves the other files. Also puts the menu
+    /// entries of the current version into the menu.
     fn launchers(&self) -> Result<()> {
+        self.menu_entries();
         let bin = self.root.join("bin");
         let current = self.current();
         let mut wanted = BTreeMap::new();
