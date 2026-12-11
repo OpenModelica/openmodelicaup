@@ -44,6 +44,7 @@ functions! {
     g_idle_add: fn(unsafe extern "C" fn(*mut c_void) -> c_int, *mut c_void) -> c_uint;
     g_signal_connect_data: fn(W, *const c_char, Callback, *mut c_void, *mut c_void, c_int) -> c_ulong;
     gtk_init_check: fn(*mut c_int, *mut c_void) -> c_int;
+    gdk_set_allowed_backends: fn(*const c_char);
     gtk_main: fn();
     gtk_main_quit: fn();
     gtk_window_new: fn(c_int) -> W;
@@ -346,6 +347,13 @@ pub fn run(root: PathBuf, index: String) -> Result<()> {
     let g = GTK.get_or_init(|| g);
     unsafe {
         (g.g_set_prgname)(text("openmodelicaup").as_ptr());
+        // Without WAYLAND_DISPLAY, GDK still connects to wayland-0 in
+        // XDG_RUNTIME_DIR, such as the compositor of WSLg, while DISPLAY names
+        // the X server to use. Qt uses X11 then, and so does this.
+        let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+        if !set("WAYLAND_DISPLAY") && !set("GDK_BACKEND") && set("DISPLAY") {
+            (g.gdk_set_allowed_backends)(text("x11").as_ptr());
+        }
         if (g.gtk_init_check)(std::ptr::null_mut(), std::ptr::null_mut()) == 0 {
             bail!("gui cannot open a display");
         }

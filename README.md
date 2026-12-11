@@ -76,7 +76,8 @@ channel follow, else the version.
 
 The window uses the controls of the system: Win32 on Windows, AppKit on macOS
 and GTK 3 on Linux. openmodelicaup loads GTK only when the window opens, so
-the commands also run where GTK is not installed. `self install` adds the
+the commands also run where GTK is not installed. Without `WAYLAND_DISPLAY`,
+the window uses the X server of `DISPLAY`, as Qt programs do. `self install` adds the
 window to the menu of the desktop on Linux
 (`~/.local/share/applications/openmodelicaup.desktop`) and to the Start menu on
 Windows.
