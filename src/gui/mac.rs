@@ -2,7 +2,6 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use objc2::rc::Retained;
@@ -10,17 +9,18 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSAutoresizingMaskOptions, NSBackingStoreType, NSBorderType, NSButton, NSColor, NSControl,
-    NSControlTextEditingDelegate, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSImageCell,
-    NSImageScaling, NSMenu, NSMenuItem, NSPopUpButton, NSProgressIndicator, NSScrollView, NSTableColumn, NSTableView,
-    NSTableViewDataSource, NSTableViewDelegate, NSTextField, NSView, NSWindow, NSWindowStyleMask, NSWorkspace,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSBorderType, NSButton, NSColor, NSControl, NSControlStateValueOff,
+    NSControlStateValueOn, NSControlTextEditingDelegate, NSFont, NSFontAttributeName, NSForegroundColorAttributeName,
+    NSImage, NSImageCell, NSImageScaling, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPopUpButton,
+    NSProgressIndicator, NSScrollView, NSTableColumn, NSTableView, NSTableViewDataSource, NSTableViewDelegate,
+    NSTextField, NSView, NSWindow, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     NSIndexSet, NSInteger, NSMutableAttributedString, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRange,
     NSRect, NSSize, NSString,
 };
 
-use super::{App, BUTTONS, Button, Mark, TITLE, View, with_app};
+use super::{App, BUTTONS, Button, Config, Field, Mark, TITLE, View, with_app};
 
 /// The rows of the table of the versions (tag 0) and of the programs (tag 1),
 /// and the icons of the programs.
@@ -118,8 +118,13 @@ define_class!(
         #[unsafe(method(clicked:))]
         fn clicked(&self, sender: &NSControl) {
             if let Some((button, _)) = usize::try_from(sender.tag()).ok().and_then(|i| BUTTONS.get(i)) {
-                clicked(*button);
+                clicked(self, *button);
             }
+        }
+
+        #[unsafe(method(chooseRoot:))]
+        fn choose_root(&self, _sender: &AnyObject) {
+            choose_root();
         }
 
         #[unsafe(method(changed:))]
@@ -148,6 +153,7 @@ struct Mac {
     programs: Retained<NSTableView>,
     channels: Retained<NSPopUpButton>,
     builds: Retained<NSPopUpButton>,
+    cli: Retained<NSButton>,
     buttons: Vec<Retained<NSButton>>,
     progress: Retained<NSProgressIndicator>,
     status: Retained<NSTextField>,
@@ -218,6 +224,19 @@ impl View for Mac {
         self.builds.setEnabled(rows.len() > 1);
     }
 
+    fn set_cli(&self, checked: bool, enabled: bool) {
+        self.cli.setState(if checked {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        self.cli.setEnabled(enabled);
+    }
+
+    fn cli(&self) -> bool {
+        self.cli.state() == NSControlStateValueOn
+    }
+
     fn selected_build(&self) -> Option<usize> {
         usize::try_from(self.builds.indexOfSelectedItem()).ok()
     }
@@ -246,7 +265,83 @@ impl View for Mac {
     }
 }
 
-fn clicked(button: Button) {
+thread_local! {
+    /// The root field of the open settings dialog.
+    static ROOT_FIELD: RefCell<Option<Retained<NSTextField>>> = const { RefCell::new(None) };
+}
+
+fn choose_root() {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let Some(field) = ROOT_FIELD.with_borrow(Clone::clone) else {
+        return;
+    };
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setCanChooseDirectories(true);
+    panel.setCanChooseFiles(false);
+    panel.setCanCreateDirectories(true);
+    if panel.runModal() == NSModalResponseOK
+        && let Some(path) = panel.URL().and_then(|url| url.path())
+    {
+        field.setStringValue(&path);
+    }
+}
+
+/// The values that the user saves in the settings dialog; the first field
+/// is a directory.
+fn settings_dialog(target: &AnyObject, fields: &[Field; 3]) -> Option<[String; 3]> {
+    let mtm = MainThreadMarker::new()?;
+    let ns = NSString::from_str;
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&ns("Settings"));
+    alert.setInformativeText(&ns("An empty field uses the default, which it shows in grey."));
+    alert.addButtonWithTitle(&ns("Save"));
+    alert.addButtonWithTitle(&ns("Cancel"));
+    let view = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, 480.0, 170.0));
+    let row = |y: f64, f: &Field, width: f64| {
+        let label = NSTextField::labelWithString(&ns(f.name), mtm);
+        label.setFrame(rect(0.0, y + 3.0, 110.0, 18.0));
+        view.addSubview(&label);
+        let value = if f.fixed.is_some() { &f.default } else { &f.value };
+        let field = NSTextField::textFieldWithString(&ns(value), mtm);
+        field.setFrame(rect(115.0, y, width, 24.0));
+        field.setPlaceholderString(Some(&ns(&f.default)));
+        view.addSubview(&field);
+        if let Some(from) = f.fixed {
+            field.setEnabled(false);
+            let note = format!("Set by {from}, which decides before the settings file");
+            let note = NSTextField::labelWithString(&ns(&note), mtm);
+            note.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+            note.setFrame(rect(115.0, y - 18.0, 365.0, 16.0));
+            view.addSubview(&note);
+        }
+        field
+    };
+    let entries: Vec<Retained<NSTextField>> = (fields.iter().enumerate())
+        .map(|(i, f)| row(142.0 - 50.0 * i as f64, f, if i == 0 { 265.0 } else { 365.0 }))
+        .collect();
+    let choose = unsafe {
+        NSButton::buttonWithTitle_target_action(&ns("Choose…"), Some(target), Some(sel!(chooseRoot:)), mtm)
+    };
+    choose.setFrame(rect(384.0, 140.0, 96.0, 28.0));
+    choose.setEnabled(fields[0].fixed.is_none());
+    view.addSubview(&choose);
+    alert.setAccessoryView(Some(&view));
+    ROOT_FIELD.set(Some(entries[0].clone()));
+    let saved = alert.runModal() == NSAlertFirstButtonReturn;
+    ROOT_FIELD.set(None);
+    saved.then(|| std::array::from_fn(|i| entries[i].stringValue().to_string()))
+}
+
+fn clicked(delegate: &Delegate, button: Button) {
+    if button == Button::Settings {
+        let Some(fields) = with_app(|app| app.settings()).flatten() else {
+            return;
+        };
+        if let Some(values) = settings_dialog(delegate, &fields) {
+            with_app(|app| app.save_settings(&values));
+        }
+        return;
+    }
     if button == Button::Remove {
         let Some(name) = with_app(|app| app.selected()).flatten() else {
             return;
@@ -303,7 +398,7 @@ fn menu(app: &NSApplication, mtm: MainThreadMarker) {
     app.setMainMenu(Some(&bar));
 }
 
-pub fn run(root: PathBuf, index: String) -> Result<()> {
+pub fn run(config: Config) -> Result<()> {
     let mtm = MainThreadMarker::new().context("gui must run on the main thread")?;
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
@@ -347,7 +442,7 @@ pub fn run(root: PathBuf, index: String) -> Result<()> {
     );
     let current = NSTextField::labelWithString(&NSString::from_str(""), mtm);
     current.setFont(Some(&NSFont::boldSystemFontOfSize(15.0)));
-    add(&current, rect(12.0, height - 36.0, inner, 22.0), wide | top);
+    add(&current, rect(12.0, height - 36.0, inner - 120.0, 22.0), wide | top);
     let label = NSTextField::labelWithString(&NSString::from_str("Installed versions"), mtm);
     add(&label, rect(12.0, height - 64.0, left, 18.0), wide | top);
     let label = NSTextField::labelWithString(&NSString::from_str("Programs"), mtm);
@@ -408,8 +503,21 @@ pub fn run(root: PathBuf, index: String) -> Result<()> {
     add(&buttons[1], rect(8.0, 138.0, 136.0, 32.0), bottom);
     add(&buttons[2], rect(144.0, 138.0, 136.0, 32.0), bottom);
     add(&buttons[3], rect(x2 - 4.0, 138.0, right + 8.0, 32.0), after | bottom);
+    add(
+        &buttons[4],
+        rect(width - 126.0, height - 40.0, 120.0, 32.0),
+        after | top,
+    );
     let label = NSTextField::labelWithString(&NSString::from_str("Channel and build"), mtm);
-    add(&label, rect(12.0, 112.0, inner, 18.0), wide | bottom);
+    add(&label, rect(12.0, 112.0, inner - 210.0, 18.0), wide | bottom);
+    let cli = unsafe {
+        NSButton::checkboxWithTitle_target_action(&NSString::from_str("Command-line tools only"), None, None, mtm)
+    };
+    add(
+        &cli,
+        rect(width - 212.0, 110.0, 200.0, 22.0),
+        NSAutoresizingMaskOptions::ViewMinXMargin | bottom,
+    );
     let popup = || {
         let popup = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), rect(0.0, 0.0, 0.0, 0.0), false);
         unsafe {
@@ -442,12 +550,13 @@ pub fn run(root: PathBuf, index: String) -> Result<()> {
         programs,
         channels,
         builds,
+        cli,
         buttons,
         progress,
         status,
     };
     view.set_progress(None);
-    App::install(Box::new(view), root, index, wake);
+    App::install(Box::new(view), config, wake);
     window.center();
     window.makeKeyAndOrderFront(None);
     #[allow(deprecated)]

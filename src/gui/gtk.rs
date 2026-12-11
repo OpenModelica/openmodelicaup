@@ -2,12 +2,11 @@
 //! also run where GTK is not installed.
 
 use std::ffi::{CString, c_char, c_int, c_uint, c_ulong, c_void};
-use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail};
 
-use super::{App, BUTTONS, Button, Mark, TITLE, View, with_app};
+use super::{App, BUTTONS, Button, Config, Field, Mark, TITLE, View, with_app};
 
 type W = *mut c_void;
 
@@ -24,6 +23,7 @@ macro_rules! functions {
         struct Gtk {
             $($name: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*
             gtk_message_dialog_new: unsafe extern "C" fn(W, c_int, c_int, c_int, *const c_char, ...) -> W,
+            gtk_file_chooser_dialog_new: unsafe extern "C" fn(*const c_char, W, c_int, *const c_char, ...) -> W,
         }
 
         impl Gtk {
@@ -32,6 +32,7 @@ macro_rules! functions {
                     Ok(Gtk {
                         $($name: *lib.get(concat!(stringify!($name), "\0").as_bytes())?,)*
                         gtk_message_dialog_new: *lib.get(b"gtk_message_dialog_new\0")?,
+                        gtk_file_chooser_dialog_new: *lib.get(b"gtk_file_chooser_dialog_new\0")?,
                     })
                 }
             }
@@ -91,6 +92,28 @@ functions! {
     gtk_progress_bar_set_fraction: fn(W, f64);
     gtk_dialog_add_button: fn(W, *const c_char, c_int) -> W;
     gtk_dialog_run: fn(W) -> c_int;
+    gtk_dialog_new: fn() -> W;
+    gtk_dialog_get_content_area: fn(W) -> W;
+    gtk_dialog_set_default_response: fn(W, c_int);
+    gtk_window_set_transient_for: fn(W, W);
+    gtk_window_set_modal: fn(W, c_int);
+    gtk_grid_new: fn() -> W;
+    gtk_grid_attach: fn(W, W, c_int, c_int, c_int, c_int);
+    gtk_grid_set_row_spacing: fn(W, c_uint);
+    gtk_grid_set_column_spacing: fn(W, c_uint);
+    gtk_entry_new: fn() -> W;
+    gtk_entry_set_text: fn(W, *const c_char);
+    gtk_entry_get_text: fn(W) -> *const c_char;
+    gtk_entry_set_placeholder_text: fn(W, *const c_char);
+    gtk_entry_set_width_chars: fn(W, c_int);
+    gtk_entry_set_activates_default: fn(W, c_int);
+    gtk_file_chooser_get_filename: fn(W) -> *mut c_char;
+    gtk_file_chooser_set_current_folder: fn(W, *const c_char) -> c_int;
+    gtk_widget_get_toplevel: fn(W) -> W;
+    gtk_widget_set_hexpand: fn(W, c_int);
+    gtk_check_button_new_with_label: fn(*const c_char) -> W;
+    gtk_toggle_button_get_active: fn(W) -> c_int;
+    gtk_toggle_button_set_active: fn(W, c_int);
     gtk_widget_set_sensitive: fn(W, c_int);
     gtk_widget_set_visible: fn(W, c_int);
     gtk_widget_set_size_request: fn(W, c_int, c_int);
@@ -121,6 +144,7 @@ const QUESTION: c_int = 2;
 const BUTTONS_NONE: c_int = 0;
 const RESPONSE_ACCEPT: c_int = -3;
 const RESPONSE_CANCEL: c_int = -6;
+const SELECT_FOLDER: c_int = 2;
 
 struct Gui {
     window: W,
@@ -129,6 +153,7 @@ struct Gui {
     programs: W,
     channels: W,
     builds: W,
+    cli: W,
     buttons: Vec<(Button, W)>,
     status: W,
     progress: W,
@@ -286,6 +311,18 @@ impl View for Gui {
         unsafe { (gtk().gtk_widget_set_sensitive)(self.builds, (rows.len() > 1).into()) };
     }
 
+    fn set_cli(&self, checked: bool, enabled: bool) {
+        let g = gtk();
+        unsafe {
+            (g.gtk_toggle_button_set_active)(self.cli, checked.into());
+            (g.gtk_widget_set_sensitive)(self.cli, enabled.into());
+        }
+    }
+
+    fn cli(&self) -> bool {
+        unsafe { (gtk().gtk_toggle_button_get_active)(self.cli) != 0 }
+    }
+
     fn selected_build(&self) -> Option<usize> {
         usize::try_from(unsafe { (gtk().gtk_combo_box_get_active)(self.builds) }).ok()
     }
@@ -353,8 +390,112 @@ unsafe extern "C" fn activated() {
     with_app(|app| app.clicked(Button::Start));
 }
 
+fn entry_text(entry: W) -> String {
+    unsafe { std::ffi::CStr::from_ptr((gtk().gtk_entry_get_text)(entry)) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+unsafe extern "C" fn choose_root(_button: W, entry: *mut c_void) {
+    let g = gtk();
+    unsafe {
+        let chooser = (g.gtk_file_chooser_dialog_new)(
+            text("Root directory").as_ptr(),
+            (g.gtk_widget_get_toplevel)(entry),
+            SELECT_FOLDER,
+            text("_Cancel").as_ptr(),
+            RESPONSE_CANCEL,
+            text("_Select").as_ptr(),
+            RESPONSE_ACCEPT,
+            std::ptr::null::<c_char>(),
+        );
+        let current = entry_text(entry);
+        if !current.is_empty() {
+            (g.gtk_file_chooser_set_current_folder)(chooser, text(&current).as_ptr());
+        }
+        if (g.gtk_dialog_run)(chooser) == RESPONSE_ACCEPT {
+            let name = (g.gtk_file_chooser_get_filename)(chooser);
+            if !name.is_null() {
+                (g.gtk_entry_set_text)(entry, name);
+                (g.g_free)(name.cast());
+            }
+        }
+        (g.gtk_widget_destroy)(chooser);
+    }
+}
+
+/// The values that the user saves in the settings dialog; the first field
+/// is a directory.
+fn settings_dialog(fields: &[Field; 3]) -> Option<[String; 3]> {
+    let g = gtk();
+    unsafe {
+        let dialog = (g.gtk_dialog_new)();
+        (g.gtk_window_set_title)(dialog, text("Settings").as_ptr());
+        (g.gtk_window_set_transient_for)(dialog, WINDOW.get());
+        (g.gtk_window_set_modal)(dialog, 1);
+        (g.gtk_dialog_add_button)(dialog, text("_Cancel").as_ptr(), RESPONSE_CANCEL);
+        (g.gtk_dialog_add_button)(dialog, text("_Save").as_ptr(), RESPONSE_ACCEPT);
+        (g.gtk_dialog_set_default_response)(dialog, RESPONSE_ACCEPT);
+        let grid = (g.gtk_grid_new)();
+        (g.gtk_grid_set_row_spacing)(grid, 6);
+        (g.gtk_grid_set_column_spacing)(grid, 8);
+        (g.gtk_container_set_border_width)(grid, 12);
+        (g.gtk_container_add)((g.gtk_dialog_get_content_area)(dialog), grid);
+        let row = |top: c_int, field: &Field, choose: bool| {
+            (g.gtk_grid_attach)(grid, markup_label(&escape(field.name)), 0, top, 1, 1);
+            let entry = (g.gtk_entry_new)();
+            (g.gtk_entry_set_placeholder_text)(entry, text(&field.default).as_ptr());
+            (g.gtk_entry_set_width_chars)(entry, 48);
+            (g.gtk_entry_set_activates_default)(entry, 1);
+            (g.gtk_widget_set_hexpand)(entry, 1);
+            (g.gtk_grid_attach)(grid, entry, 1, top, if choose { 1 } else { 2 }, 1);
+            let value = if field.fixed.is_some() {
+                &field.default
+            } else {
+                &field.value
+            };
+            (g.gtk_entry_set_text)(entry, text(value).as_ptr());
+            if choose {
+                let button = (g.gtk_button_new_with_label)(text("Choose…").as_ptr());
+                let callback = std::mem::transmute::<unsafe extern "C" fn(W, *mut c_void), Callback>(choose_root);
+                connect(button, "clicked", callback, entry as usize);
+                (g.gtk_widget_set_sensitive)(button, field.fixed.is_none().into());
+                (g.gtk_grid_attach)(grid, button, 2, top, 1, 1);
+            }
+            if let Some(from) = field.fixed {
+                (g.gtk_widget_set_sensitive)(entry, 0);
+                let note = format!(
+                    "<small>Set by {}, which decides before the settings file</small>",
+                    escape(from)
+                );
+                (g.gtk_grid_attach)(grid, markup_label(&note), 1, top + 1, 2, 1);
+            }
+            entry
+        };
+        let entries: Vec<W> = (fields.iter().enumerate())
+            .map(|(i, f)| row(2 * i as c_int, f, i == 0))
+            .collect();
+        let note = "<small>An empty field uses the default, which it shows in grey.</small>";
+        (g.gtk_grid_attach)(grid, markup_label(note), 0, 2 * fields.len() as c_int, 3, 1);
+        (g.gtk_widget_show_all)(dialog);
+        let saved = (g.gtk_dialog_run)(dialog) == RESPONSE_ACCEPT;
+        let out = saved.then(|| std::array::from_fn(|i| entry_text(entries[i])));
+        (g.gtk_widget_destroy)(dialog);
+        out
+    }
+}
+
 unsafe extern "C" fn clicked(_widget: W, data: *mut c_void) {
     let button = BUTTONS[data as usize].0;
+    if button == Button::Settings {
+        let Some(fields) = with_app(|app| app.settings()).flatten() else {
+            return;
+        };
+        if let Some(values) = settings_dialog(&fields) {
+            with_app(|app| app.save_settings(&values));
+        }
+        return;
+    }
     if button == Button::Remove {
         let Some(name) = with_app(|app| app.selected()).flatten() else {
             return;
@@ -388,7 +529,7 @@ fn connect(widget: W, signal: &str, callback: Callback, data: usize) {
     };
 }
 
-pub fn run(root: PathBuf, index: String) -> Result<()> {
+pub fn run(config: Config) -> Result<()> {
     let lib = unsafe { libloading::Library::new("libgtk-3.so.0") }.context("gui needs GTK 3")?;
     let g = Gtk::load(&lib)?;
     std::mem::forget(lib);
@@ -412,7 +553,7 @@ pub fn run(root: PathBuf, index: String) -> Result<()> {
         (g.gtk_widget_show_all)(gui.window);
         (g.gtk_widget_set_visible)(gui.progress, 0);
     }
-    App::install(Box::new(gui), root, index, wake);
+    App::install(Box::new(gui), config, wake);
     unsafe { (g.gtk_main)() };
     Ok(())
 }
@@ -433,8 +574,10 @@ unsafe fn build(g: &Gtk) -> Gui {
             (g.gtk_label_set_xalign)(label, 0.0);
             label
         };
+        let header = (g.gtk_box_new)(HORIZONTAL, 6);
         let current = label("");
-        (g.gtk_box_pack_start)(column, current, 0, 0, 0);
+        (g.gtk_box_pack_start)(header, current, 1, 1, 0);
+        (g.gtk_box_pack_start)(column, header, 0, 0, 0);
         let lists = (g.gtk_box_new)(HORIZONTAL, 12);
         (g.gtk_box_pack_start)(column, lists, 1, 1, 0);
         let scrolled_list = |title: &str| {
@@ -475,8 +618,13 @@ unsafe fn build(g: &Gtk) -> Gui {
         }
         (g.gtk_box_pack_start)(versions, row, 0, 0, 0);
         (g.gtk_box_pack_start)(programs_side, button(3), 0, 0, 0);
+        (g.gtk_box_pack_start)(header, button(4), 0, 0, 0);
 
-        (g.gtk_box_pack_start)(column, label("Channel and build"), 0, 0, 6);
+        let row = (g.gtk_box_new)(HORIZONTAL, 6);
+        (g.gtk_box_pack_start)(row, label("Channel and build"), 1, 1, 0);
+        let cli = (g.gtk_check_button_new_with_label)(text("Command-line tools only").as_ptr());
+        (g.gtk_box_pack_start)(row, cli, 0, 0, 0);
+        (g.gtk_box_pack_start)(column, row, 0, 0, 6);
         let row = (g.gtk_box_new)(HORIZONTAL, 6);
         let channels = (g.gtk_combo_box_text_new)();
         markup_combo(channels);
@@ -503,6 +651,7 @@ unsafe fn build(g: &Gtk) -> Gui {
             programs,
             channels,
             builds,
+            cli,
             buttons,
             status,
             progress,
