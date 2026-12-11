@@ -9,17 +9,18 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use anyhow::{Result, bail};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    COLOR_BTNFACE, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateFontIndirectW,
-    CreatePen, CreateSolidBrush, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawFocusRect,
-    DrawTextW, FW_BOLD, FillRect, GetSysColor, GetSysColorBrush, HBRUSH, HDC, HFONT, PS_SOLID, Polygon, SelectObject,
-    SetBkMode, SetTextColor, TRANSPARENT,
+    COLOR_BTNFACE, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT,
+    CreateFontIndirectW, CreatePen, CreateSolidBrush, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+    DeleteObject, DrawFocusRect, DrawTextW, FW_BOLD, FillRect, GetSysColor, GetSysColorBrush, HBRUSH, HDC, HFONT,
+    PS_SOLID, Polygon, Polyline, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemServices::SS_LEFT;
 use windows_sys::Win32::UI::Controls::{
     DRAWITEMSTRUCT, ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
-    MEASUREITEMSTRUCT, ODS_FOCUS, ODS_SELECTED, PBM_SETPOS, PBM_SETRANGE32, PROGRESS_CLASSW,
+    MEASUREITEMSTRUCT, ODS_COMBOBOXEDIT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, ODT_COMBOBOX, PBM_SETPOS,
+    PBM_SETRANGE32, PROGRESS_CLASSW,
 };
 use windows_sys::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
@@ -28,11 +29,12 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::{App, BUTTONS, Button, TITLE, View, with_app};
+use super::{App, BUTTONS, Button, Mark, TITLE, View, with_app};
 
 const LIST: usize = 100;
 const CHANNELS: usize = 101;
 const PROGRAMS: usize = 102;
+const BUILDS: usize = 103;
 /// The ids of the buttons are BUTTON + their index in BUTTONS.
 const BUTTON: usize = 200;
 const WAKE: u32 = WM_APP;
@@ -47,6 +49,7 @@ struct Controls {
     programs: HWND,
     channel: HWND,
     channels: HWND,
+    builds: HWND,
     buttons: [HWND; 4],
     progress: HWND,
     status: HWND,
@@ -77,7 +80,14 @@ struct Rows {
     current: Option<usize>,
     /// The programs and their icons, which this program destroys.
     programs: Vec<(String, HICON)>,
+    /// The rows of the channels and of the builds.
+    combos: [Vec<(String, Mark)>; 2],
 }
+
+/// The height of a row of the combo boxes.
+const COMBO_ROW: i32 = 20;
+const GREEN: u32 = 0x0069_a226;
+const GOLD: u32 = 0x000a_a5e5;
 
 /// The height of a row of the lists.
 const ROW: i32 = 26;
@@ -95,6 +105,105 @@ fn exe_icon(program: &std::path::Path, size: i32) -> HICON {
     icon
 }
 
+/// A filled polygon in `fill` with an outline in `line`.
+fn polygon(hdc: HDC, points: &[POINT], fill: u32, line: u32) {
+    unsafe {
+        let (brush, pen) = (CreateSolidBrush(fill), CreatePen(PS_SOLID, 1, line));
+        let (old_brush, old_pen) = (SelectObject(hdc, brush), SelectObject(hdc, pen));
+        Polygon(hdc, points.as_ptr(), points.len() as i32);
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        DeleteObject(brush);
+        DeleteObject(pen);
+    }
+}
+
+/// A green check mark in the square of side `s` at (x, y).
+fn check(hdc: HDC, x: i32, y: i32, s: i32) {
+    let points = [
+        POINT { x, y: y + s / 2 },
+        POINT {
+            x: x + s * 2 / 5,
+            y: y + s * 9 / 10,
+        },
+        POINT {
+            x: x + s,
+            y: y + s / 10,
+        },
+    ];
+    unsafe {
+        let pen = CreatePen(PS_SOLID, (s / 5).max(2), GREEN);
+        let old = SelectObject(hdc, pen);
+        Polyline(hdc, points.as_ptr(), points.len() as i32);
+        SelectObject(hdc, old);
+        DeleteObject(pen);
+    }
+}
+
+/// A yellow warning triangle with an exclamation mark in the square of side
+/// `s` at (x, y).
+fn warning(hdc: HDC, x: i32, y: i32, s: i32) {
+    let triangle = [
+        POINT { x: x + s / 2, y },
+        POINT { x: x + s, y: y + s },
+        POINT { x, y: y + s },
+    ];
+    polygon(hdc, &triangle, GOLD, 0x000b_86b8);
+    let w = (s / 8).max(1);
+    let bar = |top: i32, bottom: i32| RECT {
+        left: x + s / 2 - w / 2,
+        top: y + top,
+        right: x + s / 2 - w / 2 + w,
+        bottom: y + bottom,
+    };
+    unsafe {
+        let dark = CreateSolidBrush(0x0020_2020);
+        FillRect(hdc, &bar(s * 3 / 10, s * 7 / 10), dark);
+        FillRect(hdc, &bar(s * 4 / 5, s * 4 / 5 + w), dark);
+        DeleteObject(dark);
+    }
+}
+
+fn draw_combo(c: &Controls, d: &DRAWITEMSTRUCT) {
+    if d.itemID == u32::MAX {
+        return;
+    }
+    let px = |n: i32| n * dpi(c.window) / 96;
+    let selected = d.itemState & ODS_SELECTED != 0;
+    let disabled = d.itemState & ODS_DISABLED != 0;
+    let fore = match (selected, disabled) {
+        (_, true) => COLOR_GRAYTEXT,
+        (true, false) => COLOR_HIGHLIGHTTEXT,
+        (false, false) => COLOR_WINDOWTEXT,
+    };
+    unsafe {
+        // The theme draws the background of the closed box.
+        if selected && !disabled {
+            FillRect(d.hDC, &d.rcItem, GetSysColorBrush(COLOR_HIGHLIGHT));
+        } else if d.itemState & ODS_COMBOBOXEDIT == 0 {
+            FillRect(d.hDC, &d.rcItem, GetSysColorBrush(COLOR_WINDOW));
+        }
+        SetBkMode(d.hDC, TRANSPARENT as i32);
+        SetTextColor(d.hDC, GetSysColor(fore));
+    }
+    let k = usize::from(d.CtlID as usize == BUILDS);
+    let (name, mark) =
+        (ROWS.with_borrow(|r| r.combos[k].get(d.itemID as usize).cloned())).unwrap_or((String::new(), Mark::None));
+    let (size, left) = (px(12), d.rcItem.left + px(4));
+    let top = (d.rcItem.top + d.rcItem.bottom - size) / 2;
+    match mark {
+        Mark::Check => check(d.hDC, left, top, size),
+        Mark::Warning => warning(d.hDC, left, top, size),
+        Mark::None => {}
+    }
+    let mut rect = RECT {
+        left: left + size + px(6),
+        ..d.rcItem
+    };
+    let flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+    unsafe { DrawTextW(d.hDC, wide(&name).as_ptr(), -1, &mut rect, flags) };
+}
+
 /// A five-pointed star of radius `r` around (x, y), in gold.
 fn star(hdc: HDC, x: i32, y: i32, r: i32) {
     let points: Vec<POINT> = (0..10)
@@ -107,16 +216,7 @@ fn star(hdc: HDC, x: i32, y: i32, r: i32) {
             }
         })
         .collect();
-    let gold = 0x000a_a5e5;
-    unsafe {
-        let (brush, pen) = (CreateSolidBrush(gold), CreatePen(PS_SOLID, 1, gold));
-        let (old_brush, old_pen) = (SelectObject(hdc, brush), SelectObject(hdc, pen));
-        Polygon(hdc, points.as_ptr(), points.len() as i32);
-        SelectObject(hdc, old_brush);
-        SelectObject(hdc, old_pen);
-        DeleteObject(brush);
-        DeleteObject(pen);
-    }
+    polygon(hdc, &points, GOLD, GOLD);
 }
 
 fn draw(c: &Controls, d: &DRAWITEMSTRUCT) {
@@ -184,6 +284,14 @@ fn draw(c: &Controls, d: &DRAWITEMSTRUCT) {
     }
 }
 
+fn fill_combo(combo: HWND, rows: &[(String, Mark)], selected: Option<usize>) {
+    send(combo, CB_RESETCONTENT, 0, 0);
+    for (row, _) in rows {
+        send(combo, CB_ADDSTRING, 0, wide(row).as_ptr() as isize);
+    }
+    send(combo, CB_SETCURSEL, selected.unwrap_or(usize::MAX), 0);
+}
+
 fn fill(list: HWND, rows: &[String], selected: Option<usize>) {
     send(list, LB_RESETCONTENT, 0, 0);
     for row in rows {
@@ -223,12 +331,19 @@ impl View for Controls {
         usize::try_from(send(self.programs, LB_GETCURSEL, 0, 0)).ok()
     }
 
-    fn set_channels(&self, rows: &[String], selected: Option<usize>) {
-        send(self.channels, CB_RESETCONTENT, 0, 0);
-        for row in rows {
-            send(self.channels, CB_ADDSTRING, 0, wide(row).as_ptr() as isize);
-        }
-        send(self.channels, CB_SETCURSEL, selected.unwrap_or(usize::MAX), 0);
+    fn set_channels(&self, rows: &[(String, Mark)], selected: Option<usize>) {
+        ROWS.with_borrow_mut(|r| r.combos[0] = rows.to_vec());
+        fill_combo(self.channels, rows, selected);
+    }
+
+    fn set_builds(&self, rows: &[(String, Mark)], selected: Option<usize>) {
+        ROWS.with_borrow_mut(|r| r.combos[1] = rows.to_vec());
+        fill_combo(self.builds, rows, selected);
+        unsafe { EnableWindow(self.builds, (rows.len() > 1).into()) };
+    }
+
+    fn selected_build(&self) -> Option<usize> {
+        usize::try_from(send(self.builds, CB_GETCURSEL, 0, 0)).ok()
     }
 
     fn selected_version(&self) -> Option<usize> {
@@ -284,6 +399,7 @@ fn set_font(c: &Controls, dpi: u32) {
         c.programs,
         c.channel,
         c.channels,
+        c.builds,
         c.progress,
         c.status,
     ];
@@ -336,7 +452,15 @@ fn layout(c: &Controls) {
     place(c.channel, margin, y, inner, line);
     y += line;
     let install = px(150);
-    place(c.channels, margin, y + px(2), inner - install - gap, px(300));
+    let channels = px(140);
+    place(c.channels, margin, y + px(2), channels, px(300));
+    place(
+        c.builds,
+        margin + channels + gap,
+        y + px(2),
+        inner - channels - install - 2 * gap,
+        px(300),
+    );
     place(c.buttons[0], margin + inner - install, y, install, button);
     y += button + gap;
     place(c.progress, margin, y, inner, px(16));
@@ -352,7 +476,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
             match id {
                 LIST | PROGRAMS if code == LBN_SELCHANGE => drop(with_app(App::selection_changed)),
                 PROGRAMS if code == LBN_DBLCLK => clicked(&c, Button::Start),
-                CHANNELS if code == CBN_SELCHANGE => drop(with_app(App::selection_changed)),
+                CHANNELS | BUILDS if code == CBN_SELCHANGE => drop(with_app(App::selection_changed)),
                 _ if code == BN_CLICKED && (BUTTON..BUTTON + BUTTONS.len()).contains(&id) => {
                     clicked(&c, BUTTONS[id - BUTTON].0)
                 }
@@ -372,11 +496,17 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
         }
         (WM_MEASUREITEM, _) => {
             let item = unsafe { &mut *(lparam as *mut MEASUREITEMSTRUCT) };
-            item.itemHeight = (ROW * dpi(window) / 96) as u32;
+            let row = if item.CtlType == ODT_COMBOBOX { COMBO_ROW } else { ROW };
+            item.itemHeight = (row * dpi(window) / 96) as u32;
             1
         }
         (WM_DRAWITEM, Some(c)) => {
-            draw(&c, unsafe { &*(lparam as *const DRAWITEMSTRUCT) });
+            let item = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
+            if item.CtlType == ODT_COMBOBOX {
+                draw_combo(&c, item);
+            } else {
+                draw(&c, item);
+            }
             1
         }
         (WM_DPICHANGED, Some(c)) => {
@@ -521,13 +651,20 @@ fn show(root: PathBuf, index: String) -> Result<()> {
         list: child(listbox.as_ptr(), "", list_style, WS_EX_CLIENTEDGE, LIST),
         programs_label: child(stat.as_ptr(), "Programs", SS_LEFT, 0, 0),
         programs: child(listbox.as_ptr(), "", list_style, WS_EX_CLIENTEDGE, PROGRAMS),
-        channel: child(stat.as_ptr(), "Channel", SS_LEFT, 0, 0),
+        channel: child(stat.as_ptr(), "Channel and build", SS_LEFT, 0, 0),
         channels: child(
             combobox.as_ptr(),
             "",
-            tab | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+            tab | WS_VSCROLL | (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32,
             0,
             CHANNELS,
+        ),
+        builds: child(
+            combobox.as_ptr(),
+            "",
+            tab | WS_VSCROLL | (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32,
+            0,
+            BUILDS,
         ),
         buttons: std::array::from_fn(|i| {
             child(button.as_ptr(), BUTTONS[i].1, tab | BS_PUSHBUTTON as u32, 0, BUTTON + i)

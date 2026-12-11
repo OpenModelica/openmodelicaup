@@ -20,7 +20,7 @@ use objc2_foundation::{
     NSRect, NSSize, NSString,
 };
 
-use super::{App, BUTTONS, Button, TITLE, View, with_app};
+use super::{App, BUTTONS, Button, Mark, TITLE, View, with_app};
 
 /// The rows of the table of the versions (tag 0) and of the programs (tag 1),
 /// and the icons of the programs.
@@ -36,26 +36,38 @@ impl Rows {
     }
 }
 
+/// `sign` in `color`, a space and `text`, in bold with `bold`.
+fn signed(sign: char, color: &NSColor, text: &str, bold: bool) -> Retained<NSMutableAttributedString> {
+    let out = NSMutableAttributedString::initWithString(
+        NSMutableAttributedString::alloc(),
+        &NSString::from_str(&format!("{sign} {text}")),
+    );
+    let n = sign.len_utf16();
+    unsafe {
+        out.addAttribute_value_range(NSForegroundColorAttributeName, color, NSRange::new(0, n));
+        if bold {
+            let font = NSFont::boldSystemFontOfSize(13.0);
+            out.addAttribute_value_range(
+                NSFontAttributeName,
+                &font,
+                NSRange::new(n + 1, text.encode_utf16().count()),
+            );
+        }
+    }
+    out
+}
+
 /// `name` after a star, which is yellow and the name bold for the current
 /// version, and clear for the others.
 fn version_row(name: &str, current: bool) -> Retained<AnyObject> {
-    let text = NSMutableAttributedString::initWithString(
-        NSMutableAttributedString::alloc(),
-        &NSString::from_str(&format!("★ {name}")),
-    );
     let color = if current {
         NSColor::systemYellowColor()
     } else {
         NSColor::clearColor()
     };
-    unsafe {
-        text.addAttribute_value_range(NSForegroundColorAttributeName, &color, NSRange::new(0, 1));
-        if current {
-            let bold = NSFont::boldSystemFontOfSize(13.0);
-            text.addAttribute_value_range(NSFontAttributeName, &bold, NSRange::new(2, name.encode_utf16().count()));
-        }
-    }
-    Retained::into_super(Retained::into_super(Retained::into_super(text)))
+    Retained::into_super(Retained::into_super(Retained::into_super(signed(
+        '★', &color, name, current,
+    ))))
 }
 
 define_class!(
@@ -135,9 +147,26 @@ struct Mac {
     table: Retained<NSTableView>,
     programs: Retained<NSTableView>,
     channels: Retained<NSPopUpButton>,
+    builds: Retained<NSPopUpButton>,
     buttons: Vec<Retained<NSButton>>,
     progress: Retained<NSProgressIndicator>,
     status: Retained<NSTextField>,
+}
+
+fn fill_popup(popup: &NSPopUpButton, rows: &[(String, Mark)], selected: Option<usize>) {
+    popup.removeAllItems();
+    for (row, mark) in rows {
+        popup.addItemWithTitle(&NSString::from_str(row));
+        let (sign, color) = match mark {
+            Mark::Check => ('✔', NSColor::systemGreenColor()),
+            Mark::Warning => ('⚠', NSColor::systemYellowColor()),
+            Mark::None => ('✔', NSColor::clearColor()),
+        };
+        if let Some(item) = popup.lastItem() {
+            item.setAttributedTitle(Some(&signed(sign, &color, row, false)));
+        }
+    }
+    popup.selectItemAtIndex(selected.map_or(-1, |i| i as NSInteger));
 }
 
 impl Mac {
@@ -180,12 +209,17 @@ impl View for Mac {
         usize::try_from(self.programs.selectedRow()).ok()
     }
 
-    fn set_channels(&self, rows: &[String], selected: Option<usize>) {
-        self.channels.removeAllItems();
-        for row in rows {
-            self.channels.addItemWithTitle(&NSString::from_str(row));
-        }
-        self.channels.selectItemAtIndex(selected.map_or(-1, |i| i as NSInteger));
+    fn set_channels(&self, rows: &[(String, Mark)], selected: Option<usize>) {
+        fill_popup(&self.channels, rows, selected);
+    }
+
+    fn set_builds(&self, rows: &[(String, Mark)], selected: Option<usize>) {
+        fill_popup(&self.builds, rows, selected);
+        self.builds.setEnabled(rows.len() > 1);
+    }
+
+    fn selected_build(&self) -> Option<usize> {
+        usize::try_from(self.builds.indexOfSelectedItem()).ok()
     }
 
     fn selected_version(&self) -> Option<usize> {
@@ -374,14 +408,19 @@ pub fn run(root: PathBuf, index: String) -> Result<()> {
     add(&buttons[1], rect(8.0, 138.0, 136.0, 32.0), bottom);
     add(&buttons[2], rect(144.0, 138.0, 136.0, 32.0), bottom);
     add(&buttons[3], rect(x2 - 4.0, 138.0, right + 8.0, 32.0), after | bottom);
-    let label = NSTextField::labelWithString(&NSString::from_str("Channel"), mtm);
+    let label = NSTextField::labelWithString(&NSString::from_str("Channel and build"), mtm);
     add(&label, rect(12.0, 112.0, inner, 18.0), wide | bottom);
-    let channels = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), rect(0.0, 0.0, 0.0, 0.0), false);
-    unsafe {
-        channels.setTarget(Some(target));
-        channels.setAction(Some(sel!(changed:)));
-    }
-    add(&channels, rect(10.0, 80.0, inner - 160.0, 28.0), wide | bottom);
+    let popup = || {
+        let popup = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), rect(0.0, 0.0, 0.0, 0.0), false);
+        unsafe {
+            popup.setTarget(Some(target));
+            popup.setAction(Some(sel!(changed:)));
+        }
+        popup
+    };
+    let (channels, builds) = (popup(), popup());
+    add(&channels, rect(10.0, 80.0, 146.0, 28.0), bottom);
+    add(&builds, rect(160.0, 80.0, inner - 160.0 - 150.0, 28.0), wide | bottom);
     add(
         &buttons[0],
         rect(width - 166.0, 78.0, 160.0, 32.0),
@@ -402,6 +441,7 @@ pub fn run(root: PathBuf, index: String) -> Result<()> {
         table,
         programs,
         channels,
+        builds,
         buttons,
         progress,
         status,

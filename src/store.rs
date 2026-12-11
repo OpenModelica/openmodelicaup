@@ -69,6 +69,7 @@ pub struct Updated {
 pub struct Installed {
     pub name: String,
     pub channel: String,
+    pub version: String,
     pub home: PathBuf,
     pub current: bool,
 }
@@ -601,6 +602,7 @@ impl<'r> Store<'r> {
             .map(|(name, state)| Installed {
                 home: self.versions.join(&name),
                 current: current.as_ref() == Some(&name),
+                version: version_of(&name, &state),
                 channel: state.channel,
                 name,
             })

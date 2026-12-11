@@ -7,9 +7,16 @@ use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail};
 
-use super::{App, BUTTONS, Button, TITLE, View, with_app};
+use super::{App, BUTTONS, Button, Mark, TITLE, View, with_app};
 
 type W = *mut c_void;
+
+#[repr(C)]
+struct GList {
+    data: *mut c_void,
+    next: *mut GList,
+    prev: *mut GList,
+}
 type Callback = unsafe extern "C" fn();
 
 macro_rules! functions {
@@ -38,6 +45,10 @@ functions! {
     g_free: fn(*mut c_void);
     g_error_free: fn(*mut c_void);
     g_object_unref: fn(W);
+    g_list_free: fn(*mut GList);
+    gtk_cell_layout_get_cells: fn(W) -> *mut GList;
+    gtk_cell_layout_clear_attributes: fn(W, W);
+    gtk_cell_layout_add_attribute: fn(W, W, *const c_char, c_int);
     gdk_pixbuf_new_from_file_at_scale: fn(*const c_char, c_int, c_int, c_int, *mut *mut c_void) -> W;
     gtk_image_new_from_pixbuf: fn(W) -> W;
     gtk_image_new_from_icon_name: fn(*const c_char, c_int) -> W;
@@ -117,6 +128,7 @@ struct Gui {
     list: W,
     programs: W,
     channels: W,
+    builds: W,
     buttons: Vec<(Button, W)>,
     status: W,
     progress: W,
@@ -186,6 +198,40 @@ fn fill(list: W, rows: Vec<W>, selected: Option<usize>) {
     }
 }
 
+/// Makes the combo box show its rows as markup.
+fn markup_combo(combo: W) {
+    let g = gtk();
+    unsafe {
+        let cells = (g.gtk_cell_layout_get_cells)(combo);
+        if !cells.is_null() {
+            let cell = (*cells).data;
+            (g.gtk_cell_layout_clear_attributes)(combo, cell);
+            (g.gtk_cell_layout_add_attribute)(combo, cell, text("markup").as_ptr(), 0);
+            (g.g_list_free)(cells);
+        }
+    }
+}
+
+fn mark(mark: Mark) -> &'static str {
+    match mark {
+        Mark::Check => "<span foreground=\"#26a269\" weight=\"bold\">✔</span>",
+        Mark::Warning => "<span foreground=\"#e5a50a\" weight=\"bold\">⚠</span>",
+        Mark::None => "<span fgalpha=\"1\">✔</span>",
+    }
+}
+
+fn fill_combo(combo: W, rows: &[(String, Mark)], selected: Option<usize>) {
+    let g = gtk();
+    unsafe {
+        (g.gtk_combo_box_text_remove_all)(combo);
+        for (row, m) in rows {
+            let markup = format!("{} {}", mark(*m), escape(row));
+            (g.gtk_combo_box_text_append_text)(combo, text(&markup).as_ptr());
+        }
+        (g.gtk_combo_box_set_active)(combo, selected.map_or(-1, |i| i as c_int));
+    }
+}
+
 fn selected(list: W) -> Option<usize> {
     let g = gtk();
     let row = unsafe { (g.gtk_list_box_get_selected_row)(list) };
@@ -231,15 +277,17 @@ impl View for Gui {
         selected(self.programs)
     }
 
-    fn set_channels(&self, rows: &[String], selected: Option<usize>) {
-        let g = gtk();
-        unsafe {
-            (g.gtk_combo_box_text_remove_all)(self.channels);
-            for row in rows {
-                (g.gtk_combo_box_text_append_text)(self.channels, text(row).as_ptr());
-            }
-            (g.gtk_combo_box_set_active)(self.channels, selected.map_or(-1, |i| i as c_int));
-        }
+    fn set_channels(&self, rows: &[(String, Mark)], selected: Option<usize>) {
+        fill_combo(self.channels, rows, selected);
+    }
+
+    fn set_builds(&self, rows: &[(String, Mark)], selected: Option<usize>) {
+        fill_combo(self.builds, rows, selected);
+        unsafe { (gtk().gtk_widget_set_sensitive)(self.builds, (rows.len() > 1).into()) };
+    }
+
+    fn selected_build(&self) -> Option<usize> {
+        usize::try_from(unsafe { (gtk().gtk_combo_box_get_active)(self.builds) }).ok()
     }
 
     fn selected_version(&self) -> Option<usize> {
@@ -428,11 +476,17 @@ unsafe fn build(g: &Gtk) -> Gui {
         (g.gtk_box_pack_start)(versions, row, 0, 0, 0);
         (g.gtk_box_pack_start)(programs_side, button(3), 0, 0, 0);
 
-        (g.gtk_box_pack_start)(column, label("Channel"), 0, 0, 6);
+        (g.gtk_box_pack_start)(column, label("Channel and build"), 0, 0, 6);
         let row = (g.gtk_box_new)(HORIZONTAL, 6);
         let channels = (g.gtk_combo_box_text_new)();
+        markup_combo(channels);
         connect(channels, "changed", changed, 0);
-        (g.gtk_box_pack_start)(row, channels, 1, 1, 0);
+        (g.gtk_widget_set_size_request)(channels, 140, -1);
+        (g.gtk_box_pack_start)(row, channels, 0, 0, 0);
+        let builds = (g.gtk_combo_box_text_new)();
+        markup_combo(builds);
+        connect(builds, "changed", changed, 0);
+        (g.gtk_box_pack_start)(row, builds, 1, 1, 0);
         (g.gtk_box_pack_start)(row, button(0), 0, 0, 0);
         (g.gtk_box_pack_start)(column, row, 0, 0, 0);
 
@@ -448,6 +502,7 @@ unsafe fn build(g: &Gtk) -> Gui {
             list,
             programs,
             channels,
+            builds,
             buttons,
             status,
             progress,

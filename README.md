@@ -68,11 +68,19 @@ The root is `%LOCALAPPDATA%\Programs\OpenModelica` on Windows,
 ## The window
 
 `openmodelicaup gui` opens a window with the current version, the installed
-versions and the channels. It installs and updates the build of a channel,
-removes a version, lists the programs of a version (its menu entries, see
-below) and starts them, and makes a version current: the channel of the
-version when it is the newest of its channel, so that the updates of the
-channel follow, else the version.
+versions and the channels. In it you can:
+
+- install the newest build of a channel, or an older build that the server
+  keeps, which deletes no version;
+- remove a version;
+- start the programs of a version (its menu entries, see below);
+- make a version current: the channel of the version when it is the newest
+  of its channel, so that the updates of the channel follow, else the
+  version.
+
+A green check marks a channel whose newest build is installed, and an
+installed build; a yellow warning marks a channel with only older builds
+installed.
 
 The window uses the controls of the system: Win32 on Windows, AppKit on macOS
 and GTK 3 on Linux. openmodelicaup loads GTK only when the window opens, so
