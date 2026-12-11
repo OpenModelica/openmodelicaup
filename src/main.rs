@@ -2,6 +2,7 @@ mod elf;
 mod fetch;
 mod gui;
 mod manifest;
+mod menu;
 mod report;
 mod settings;
 mod store;

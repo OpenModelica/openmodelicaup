@@ -17,6 +17,7 @@ use anyhow::Result;
 
 use crate::elf;
 use crate::manifest::Index;
+use crate::menu;
 use crate::report::Report;
 use crate::store::{Installed, Store};
 
@@ -45,14 +46,20 @@ pub const BUTTONS: [(Button, &str); 4] = [
     (Button::Install, "Install or update"),
     (Button::Default, "Make current"),
     (Button::Remove, "Remove"),
-    (Button::Start, "Start OMEdit"),
+    (Button::Start, "Start"),
 ];
 
 pub const TITLE: &str = "openmodelicaup";
 
 /// The widgets of a front end.
 pub trait View {
-    fn set_versions(&self, rows: &[String], selected: Option<usize>);
+    /// The line in bold above the versions.
+    fn set_current(&self, text: &str);
+    /// The names of the versions; a star and bold mark the current one.
+    fn set_versions(&self, rows: &[String], current: Option<usize>, selected: Option<usize>);
+    /// The programs of the selected version, with their icons.
+    fn set_programs(&self, programs: &[menu::Entry]);
+    fn selected_program(&self) -> Option<usize>;
     fn set_channels(&self, rows: &[String], selected: Option<usize>);
     fn selected_version(&self) -> Option<usize>;
     fn selected_channel(&self) -> Option<usize>;
@@ -98,6 +105,8 @@ pub struct App {
     root: PathBuf,
     index: String,
     versions: Vec<Installed>,
+    /// The version whose programs the view shows, and those programs.
+    programs: Option<(String, Vec<menu::Entry>)>,
     channels: Vec<String>,
     busy: bool,
     tx: Sender<Msg>,
@@ -150,25 +159,12 @@ fn release(channel: &str) -> Option<Vec<u32>> {
     channel.split('.').map(|n| n.parse().ok()).collect()
 }
 
-/// OMEdit of the version at `home`.
-fn omedit(home: &Path) -> Option<PathBuf> {
-    let candidates = [
-        home.join("bin").join(format!("OMEdit{}", std::env::consts::EXE_SUFFIX)),
-        home.join("OMEdit.app/Contents/MacOS/OMEdit"),
-    ];
-    candidates.into_iter().find(|p| p.is_file())
-}
-
-fn start(home: &Path, program: &Path) -> std::io::Result<()> {
-    use std::process::{Command, Stdio};
-    let mut command = Command::new(program);
-    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    command.env("OPENMODELICAHOME", home);
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    let mut child = command.spawn()?;
-    std::thread::spawn(move || child.wait());
-    Ok(())
+/// The programs of `home` that start without a terminal; on Windows, a
+/// console program gets a console of its own.
+fn programs(home: &Path) -> Vec<menu::Entry> {
+    let mut entries = menu::entries(home);
+    entries.retain(|e| cfg!(windows) || !e.terminal);
+    entries
 }
 
 impl App {
@@ -181,6 +177,7 @@ impl App {
             root,
             index,
             versions: Vec::new(),
+            programs: None,
             channels: Vec::new(),
             busy: true,
             tx,
@@ -246,11 +243,15 @@ impl App {
         self.view
             .enable(Button::Default, idle && version.is_some_and(|v| !v.current));
         self.view.enable(Button::Remove, idle && version.is_some());
-        self.view
-            .enable(Button::Start, version.is_some_and(|v| omedit(&v.home).is_some()));
+        self.view.enable(Button::Start, self.view.selected_program().is_some());
     }
 
     pub fn selection_changed(&mut self) {
+        let version = self.view.selected_version().and_then(|i| self.versions.get(i));
+        if self.programs.as_ref().map(|p| &p.0) != version.map(|v| &v.name) {
+            self.programs = version.map(|v| (v.name.clone(), programs(&v.home)));
+            self.view.set_programs(self.programs.as_ref().map_or(&[], |p| &p.1));
+        }
         self.buttons();
     }
 
@@ -300,10 +301,13 @@ impl App {
                 });
             }
             (Button::Start, Some((name, _, home))) => {
-                let status = match omedit(&home).map(|p| start(&home, &p)) {
-                    Some(Ok(())) => format!("Started OMEdit of {name}"),
-                    Some(Err(e)) => format!("Cannot start OMEdit of {name}: {e}"),
-                    None => format!("{name} has no OMEdit"),
+                let program = (self.programs.as_ref())
+                    .filter(|p| p.0 == name)
+                    .and_then(|p| p.1.get(self.view.selected_program()?));
+                let Some(program) = program else { return };
+                let status = match menu::start(&home, program) {
+                    Ok(()) => format!("Started {} of {name}", program.name),
+                    Err(e) => format!("Cannot start {} of {name}: {e}", program.name),
                 };
                 self.view.set_status(&status);
             }
@@ -326,15 +330,21 @@ impl App {
                 }
                 Msg::Versions(Ok(versions)) => {
                     let old = self.selected();
-                    let rows: Vec<String> = (versions.iter())
-                        .map(|v| match v.current {
-                            true => format!("{}  (current)", v.name),
-                            false => v.name.clone(),
-                        })
-                        .collect();
-                    let selected = versions.iter().position(|v| Some(&v.name) == old.as_ref());
+                    let rows: Vec<String> = versions.iter().map(|v| v.name.clone()).collect();
+                    let current = versions.iter().position(|v| v.current);
+                    let selected = (versions.iter())
+                        .position(|v| Some(&v.name) == old.as_ref())
+                        .or(current);
+                    self.view.set_current(&match versions.iter().find(|v| v.current) {
+                        Some(v) => format!("Current version: {}", v.name),
+                        None if versions.is_empty() => "No version is installed".to_owned(),
+                        None => "No version is current".to_owned(),
+                    });
                     self.versions = versions;
-                    self.view.set_versions(&rows, selected);
+                    self.programs = None;
+                    self.view.set_programs(&[]);
+                    self.view.set_versions(&rows, current, selected);
+                    self.selection_changed();
                 }
                 Msg::Versions(Err(e)) => self.view.set_status(&format!("{e:#}")),
                 Msg::Channels(channels, current) => {

@@ -67,9 +67,10 @@ The root is `%LOCALAPPDATA%\Programs\OpenModelica` on Windows,
 
 ## The window
 
-`openmodelicaup gui` opens a window with the installed versions and the
-channels. It installs and updates the build of a channel, removes a version,
-starts OMEdit of a version and makes a version current: the channel of the
+`openmodelicaup gui` opens a window with the current version, the installed
+versions and the channels. It installs and updates the build of a channel,
+removes a version, lists the programs of a version (its menu entries, see
+below) and starts them, and makes a version current: the channel of the
 version when it is the newest of its channel, so that the updates of the
 channel follow, else the version.
 
@@ -80,6 +81,22 @@ the window uses the X server of `DISPLAY`, as Qt programs do. `self install` add
 window to the menu of the desktop on Linux
 (`~/.local/share/applications/openmodelicaup.desktop`) and to the Start menu on
 Windows.
+
+## Menu entries
+
+The menu entries of the current version go into the menu of the desktop,
+and change with the current version:
+
+- Linux: the desktop entries in `share/applications` of the version, as
+  `openmodelicaup-<name>.desktop` in `~/.local/share/applications`
+  (`$XDG_DATA_HOME`), with the paths of the version.
+- Windows: the same entries, as shortcuts in the Start menu folder
+  `OpenModelica (openmodelicaup)`, which PowerShell writes.
+- macOS: the app bundles of the version, linked into `~/Applications`. A
+  bundle there that is not such a link stays.
+
+A build without desktop entries (the releases before 2.0) gets entries for
+OMEdit, OMNotebook and OMShell, if it has them.
 
 ## Settings
 

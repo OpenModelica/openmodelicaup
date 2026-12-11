@@ -1,20 +1,25 @@
 //! The window with Win32 controls; openmodelicaup.manifest selects version 6
 //! of the common controls, which have the look of the system.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 use anyhow::{Result, bail};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{COLOR_BTNFACE, CreateFontIndirectW, DeleteObject, HBRUSH, HFONT};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    COLOR_BTNFACE, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateFontIndirectW,
+    CreatePen, CreateSolidBrush, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawFocusRect,
+    DrawTextW, FW_BOLD, FillRect, GetSysColor, GetSysColorBrush, HBRUSH, HDC, HFONT, PS_SOLID, Polygon, SelectObject,
+    SetBkMode, SetTextColor, TRANSPARENT,
+};
 use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemServices::SS_LEFT;
 use windows_sys::Win32::UI::Controls::{
-    ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, PBM_SETPOS, PBM_SETRANGE32,
-    PROGRESS_CLASSW,
+    DRAWITEMSTRUCT, ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+    MEASUREITEMSTRUCT, ODS_FOCUS, ODS_SELECTED, PBM_SETPOS, PBM_SETRANGE32, PROGRESS_CLASSW,
 };
 use windows_sys::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
@@ -27,6 +32,7 @@ use super::{App, BUTTONS, Button, TITLE, View, with_app};
 
 const LIST: usize = 100;
 const CHANNELS: usize = 101;
+const PROGRAMS: usize = 102;
 /// The ids of the buttons are BUTTON + their index in BUTTONS.
 const BUTTON: usize = 200;
 const WAKE: u32 = WM_APP;
@@ -34,8 +40,11 @@ const WAKE: u32 = WM_APP;
 #[derive(Clone, Copy)]
 struct Controls {
     window: HWND,
+    current: HWND,
     versions: HWND,
     list: HWND,
+    programs_label: HWND,
+    programs: HWND,
     channel: HWND,
     channels: HWND,
     buttons: [HWND; 4],
@@ -45,7 +54,10 @@ struct Controls {
 
 thread_local! {
     static CONTROLS: Cell<Option<Controls>> = const { Cell::new(None) };
-    static FONT: Cell<HFONT> = const { Cell::new(null_mut()) };
+    /// The font of the controls, of the current version above the lists, and of
+    /// the current version in the list.
+    static FONTS: Cell<[HFONT; 3]> = const { Cell::new([null_mut(); 3]) };
+    static ROWS: RefCell<Rows> = RefCell::default();
 }
 
 static WINDOW: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(null_mut());
@@ -58,13 +70,157 @@ fn send(w: HWND, msg: u32, wparam: usize, lparam: isize) -> isize {
     unsafe { SendMessageW(w, msg, wparam, lparam) }
 }
 
-impl View for Controls {
-    fn set_versions(&self, rows: &[String], selected: Option<usize>) {
-        send(self.list, LB_RESETCONTENT, 0, 0);
-        for row in rows {
-            send(self.list, LB_ADDSTRING, 0, wide(row).as_ptr() as isize);
+/// What the owner-drawn lists show.
+#[derive(Default)]
+struct Rows {
+    versions: Vec<String>,
+    current: Option<usize>,
+    /// The programs and their icons, which this program destroys.
+    programs: Vec<(String, HICON)>,
+}
+
+/// The height of a row of the lists.
+const ROW: i32 = 26;
+/// The size of an icon in the list of programs.
+const ICON: i32 = 20;
+
+fn dpi(window: HWND) -> i32 {
+    unsafe { GetDpiForWindow(window) }.max(96) as i32
+}
+
+fn exe_icon(program: &std::path::Path, size: i32) -> HICON {
+    let mut icon = null_mut();
+    let path = wide(&program.to_string_lossy());
+    unsafe { PrivateExtractIconsW(path.as_ptr(), 0, size, size, &mut icon, null_mut(), 1, 0) };
+    icon
+}
+
+/// A five-pointed star of radius `r` around (x, y), in gold.
+fn star(hdc: HDC, x: i32, y: i32, r: i32) {
+    let points: Vec<POINT> = (0..10)
+        .map(|k| {
+            let angle = (k as f64 * 36.0 - 90.0).to_radians();
+            let radius = if k % 2 == 0 { r as f64 } else { r as f64 * 0.45 };
+            POINT {
+                x: x + (radius * angle.cos()).round() as i32,
+                y: y + (radius * angle.sin()).round() as i32,
+            }
+        })
+        .collect();
+    let gold = 0x000a_a5e5;
+    unsafe {
+        let (brush, pen) = (CreateSolidBrush(gold), CreatePen(PS_SOLID, 1, gold));
+        let (old_brush, old_pen) = (SelectObject(hdc, brush), SelectObject(hdc, pen));
+        Polygon(hdc, points.as_ptr(), points.len() as i32);
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        DeleteObject(brush);
+        DeleteObject(pen);
+    }
+}
+
+fn draw(c: &Controls, d: &DRAWITEMSTRUCT) {
+    if d.itemID == u32::MAX {
+        return;
+    }
+    let (i, dpi) = (d.itemID as usize, dpi(c.window));
+    let px = |n: i32| n * dpi / 96;
+    let selected = d.itemState & ODS_SELECTED != 0;
+    let (back, fore) = if selected {
+        (COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT)
+    } else {
+        (COLOR_WINDOW, COLOR_WINDOWTEXT)
+    };
+    let (left, middle) = (d.rcItem.left + px(4), (d.rcItem.top + d.rcItem.bottom) / 2);
+    let mut font = FONTS.get()[0];
+    unsafe {
+        FillRect(d.hDC, &d.rcItem, GetSysColorBrush(back));
+        SetBkMode(d.hDC, TRANSPARENT as i32);
+        SetTextColor(d.hDC, GetSysColor(fore));
+    }
+    let name = ROWS.with_borrow(|rows| {
+        if d.CtlID as usize == LIST {
+            if rows.current == Some(i) {
+                star(d.hDC, left + px(ICON) / 2, middle, px(8));
+                font = FONTS.get()[2];
+            }
+            rows.versions.get(i).cloned()
+        } else {
+            let (name, icon) = rows.programs.get(i)?;
+            let icon = if icon.is_null() {
+                unsafe { LoadIconW(null_mut(), IDI_APPLICATION) }
+            } else {
+                *icon
+            };
+            let size = px(ICON);
+            unsafe {
+                DrawIconEx(
+                    d.hDC,
+                    left,
+                    middle - size / 2,
+                    icon,
+                    size,
+                    size,
+                    0,
+                    null_mut(),
+                    DI_NORMAL,
+                )
+            };
+            Some(name.clone())
         }
-        send(self.list, LB_SETCURSEL, selected.unwrap_or(usize::MAX), 0);
+    });
+    let mut rect = RECT {
+        left: left + px(ICON) + px(6),
+        ..d.rcItem
+    };
+    unsafe {
+        let old = SelectObject(d.hDC, font);
+        let flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+        DrawTextW(d.hDC, wide(&name.unwrap_or_default()).as_ptr(), -1, &mut rect, flags);
+        SelectObject(d.hDC, old);
+        if d.itemState & ODS_FOCUS != 0 {
+            DrawFocusRect(d.hDC, &d.rcItem);
+        }
+    }
+}
+
+fn fill(list: HWND, rows: &[String], selected: Option<usize>) {
+    send(list, LB_RESETCONTENT, 0, 0);
+    for row in rows {
+        send(list, LB_ADDSTRING, 0, wide(row).as_ptr() as isize);
+    }
+    send(list, LB_SETCURSEL, selected.unwrap_or(usize::MAX), 0);
+}
+
+impl View for Controls {
+    fn set_current(&self, text: &str) {
+        unsafe { SetWindowTextW(self.current, wide(text).as_ptr()) };
+    }
+
+    fn set_versions(&self, rows: &[String], current: Option<usize>, selected: Option<usize>) {
+        ROWS.with_borrow_mut(|r| {
+            r.versions = rows.to_vec();
+            r.current = current;
+        });
+        fill(self.list, rows, selected);
+    }
+
+    fn set_programs(&self, programs: &[crate::menu::Entry]) {
+        let size = ICON * dpi(self.window) / 96;
+        let icons: Vec<(String, HICON)> = (programs.iter())
+            .map(|p| (p.name.clone(), exe_icon(&p.program, size)))
+            .collect();
+        let names: Vec<String> = icons.iter().map(|(n, _)| n.clone()).collect();
+        for (_, icon) in ROWS.with_borrow_mut(|r| std::mem::replace(&mut r.programs, icons)) {
+            if !icon.is_null() {
+                unsafe { DestroyIcon(icon) };
+            }
+        }
+        fill(self.programs, &names, None);
+    }
+
+    fn selected_program(&self) -> Option<usize> {
+        usize::try_from(send(self.programs, LB_GETCURSEL, 0, 0)).ok()
     }
 
     fn set_channels(&self, rows: &[String], selected: Option<usize>) {
@@ -105,7 +261,8 @@ impl View for Controls {
     }
 }
 
-/// The font of message boxes at `dpi`, for all controls.
+/// The font of message boxes at `dpi` for all controls, in bold and larger
+/// for the current version.
 fn set_font(c: &Controls, dpi: u32) {
     let mut metrics: NONCLIENTMETRICSW = unsafe { std::mem::zeroed() };
     metrics.cbSize = size_of::<NONCLIENTMETRICSW>() as u32;
@@ -115,13 +272,32 @@ fn set_font(c: &Controls, dpi: u32) {
         return;
     }
     let font = unsafe { CreateFontIndirectW(&metrics.lfMessageFont) };
-    let all = [c.versions, c.list, c.channel, c.channels, c.progress, c.status];
+    let mut bold = metrics.lfMessageFont;
+    bold.lfWeight = FW_BOLD as i32;
+    let row = unsafe { CreateFontIndirectW(&bold) };
+    bold.lfHeight = bold.lfHeight * 5 / 4;
+    let bold = unsafe { CreateFontIndirectW(&bold) };
+    let all = [
+        c.versions,
+        c.list,
+        c.programs_label,
+        c.programs,
+        c.channel,
+        c.channels,
+        c.progress,
+        c.status,
+    ];
     for w in all.iter().chain(&c.buttons) {
         send(*w, WM_SETFONT, font as usize, 1);
     }
-    let old = FONT.replace(font);
-    if !old.is_null() {
-        unsafe { DeleteObject(old) };
+    send(c.current, WM_SETFONT, bold as usize, 1);
+    for list in [c.list, c.programs] {
+        send(list, LB_SETITEMHEIGHT, 0, (ROW * dpi as i32 / 96) as isize);
+    }
+    for old in FONTS.replace([font, bold, row]) {
+        if !old.is_null() {
+            unsafe { DeleteObject(old) };
+        }
     }
 }
 
@@ -141,18 +317,21 @@ fn layout(c: &Controls) {
         MoveWindow(control, x, y, width.max(0), height.max(0), 1);
     };
     let inner = w - 2 * margin;
-    let below = button + gap + line + button + gap + px(16) + gap + 2 * line;
+    let (right, below) = (px(180), button + gap + line + button + gap + px(16) + gap + 2 * line);
+    let (left, x2) = (inner - right - gap, margin + inner - right);
     let mut y = margin;
-    place(c.versions, margin, y, inner, line);
+    place(c.current, margin, y, inner, px(26));
+    y += px(26) + gap;
+    place(c.versions, margin, y, left, line);
+    place(c.programs_label, x2, y, right, line);
     y += line;
     let list = (h - y - gap - below - margin).max(px(60));
-    place(c.list, margin, y, inner, list);
+    place(c.list, margin, y, left, list);
+    place(c.programs, x2, y, right, list);
     y += list + gap;
-    let mut x = margin;
-    for b in &c.buttons[1..] {
-        place(*b, x, y, px(130), button);
-        x += px(130) + gap;
-    }
+    place(c.buttons[1], margin, y, px(130), button);
+    place(c.buttons[2], margin + px(130) + gap, y, px(130), button);
+    place(c.buttons[3], x2, y, right, button);
     y += button + gap;
     place(c.channel, margin, y, inner, line);
     y += line;
@@ -171,7 +350,8 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
         (WM_COMMAND, Some(c)) => {
             let (id, code) = (wparam & 0xffff, (wparam >> 16) as u32 & 0xffff);
             match id {
-                LIST if code == LBN_SELCHANGE => drop(with_app(App::selection_changed)),
+                LIST | PROGRAMS if code == LBN_SELCHANGE => drop(with_app(App::selection_changed)),
+                PROGRAMS if code == LBN_DBLCLK => clicked(&c, Button::Start),
                 CHANNELS if code == CBN_SELCHANGE => drop(with_app(App::selection_changed)),
                 _ if code == BN_CLICKED && (BUTTON..BUTTON + BUTTONS.len()).contains(&id) => {
                     clicked(&c, BUTTONS[id - BUTTON].0)
@@ -189,6 +369,15 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
                 unsafe { PostMessageW(window, WAKE, 0, 0) };
             }
             0
+        }
+        (WM_MEASUREITEM, _) => {
+            let item = unsafe { &mut *(lparam as *mut MEASUREITEMSTRUCT) };
+            item.itemHeight = (ROW * dpi(window) / 96) as u32;
+            1
+        }
+        (WM_DRAWITEM, Some(c)) => {
+            draw(&c, unsafe { &*(lparam as *const DRAWITEMSTRUCT) });
+            1
         }
         (WM_DPICHANGED, Some(c)) => {
             set_font(&c, (wparam & 0xffff) as u32);
@@ -210,8 +399,8 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lp
         (WM_GETMINMAXINFO, _) => {
             let dpi = unsafe { GetDpiForWindow(window) }.max(96) as i32;
             let info = unsafe { &mut *(lparam as *mut MINMAXINFO) };
-            info.ptMinTrackSize.x = 480 * dpi / 96;
-            info.ptMinTrackSize.y = 400 * dpi / 96;
+            info.ptMinTrackSize.x = 560 * dpi / 96;
+            info.ptMinTrackSize.y = 420 * dpi / 96;
             0
         }
         (WM_DESTROY, _) => {
@@ -323,11 +512,15 @@ fn show(root: PathBuf, index: String) -> Result<()> {
     };
     let (button, listbox, combobox, stat) = (wide("BUTTON"), wide("LISTBOX"), wide("COMBOBOX"), wide("STATIC"));
     let tab = WS_TABSTOP;
-    let list_style = tab | WS_VSCROLL | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32;
+    let list_style =
+        tab | WS_VSCROLL | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS) as u32;
     let controls = Controls {
         window,
+        current: child(stat.as_ptr(), "", SS_LEFT, 0, 0),
         versions: child(stat.as_ptr(), "Installed versions", SS_LEFT, 0, 0),
         list: child(listbox.as_ptr(), "", list_style, WS_EX_CLIENTEDGE, LIST),
+        programs_label: child(stat.as_ptr(), "Programs", SS_LEFT, 0, 0),
+        programs: child(listbox.as_ptr(), "", list_style, WS_EX_CLIENTEDGE, PROGRAMS),
         channel: child(stat.as_ptr(), "Channel", SS_LEFT, 0, 0),
         channels: child(
             combobox.as_ptr(),
@@ -349,8 +542,8 @@ fn show(root: PathBuf, index: String) -> Result<()> {
     let mut rect = RECT {
         left: 0,
         top: 0,
-        right: (560 * dpi / 96) as i32,
-        bottom: (460 * dpi / 96) as i32,
+        right: (640 * dpi / 96) as i32,
+        bottom: (480 * dpi / 96) as i32,
     };
     unsafe {
         AdjustWindowRectExForDpi(&mut rect, style, 0, 0, dpi);

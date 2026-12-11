@@ -34,6 +34,13 @@ macro_rules! functions {
 
 functions! {
     g_set_prgname: fn(*const c_char);
+    g_markup_escape_text: fn(*const c_char, isize) -> *mut c_char;
+    g_free: fn(*mut c_void);
+    g_error_free: fn(*mut c_void);
+    g_object_unref: fn(W);
+    gdk_pixbuf_new_from_file_at_scale: fn(*const c_char, c_int, c_int, c_int, *mut *mut c_void) -> W;
+    gtk_image_new_from_pixbuf: fn(W) -> W;
+    gtk_image_new_from_icon_name: fn(*const c_char, c_int) -> W;
     g_idle_add: fn(unsafe extern "C" fn(*mut c_void) -> c_int, *mut c_void) -> c_uint;
     g_signal_connect_data: fn(W, *const c_char, Callback, *mut c_void, *mut c_void, c_int) -> c_ulong;
     gtk_init_check: fn(*mut c_int, *mut c_void) -> c_int;
@@ -56,8 +63,10 @@ functions! {
     gtk_list_box_get_row_at_index: fn(W, c_int) -> W;
     gtk_list_box_row_get_index: fn(W) -> c_int;
     gtk_list_box_select_row: fn(W, W);
+    gtk_list_box_set_activate_on_single_click: fn(W, c_int);
     gtk_label_new: fn(*const c_char) -> W;
     gtk_label_set_text: fn(W, *const c_char);
+    gtk_label_set_markup: fn(W, *const c_char);
     gtk_label_set_xalign: fn(W, f32);
     gtk_label_set_line_wrap: fn(W, c_int);
     gtk_label_set_selectable: fn(W, c_int);
@@ -73,6 +82,7 @@ functions! {
     gtk_dialog_run: fn(W) -> c_int;
     gtk_widget_set_sensitive: fn(W, c_int);
     gtk_widget_set_visible: fn(W, c_int);
+    gtk_widget_set_size_request: fn(W, c_int, c_int);
     gtk_widget_set_margin_start: fn(W, c_int);
     gtk_widget_set_margin_end: fn(W, c_int);
     gtk_widget_set_margin_top: fn(W, c_int);
@@ -94,6 +104,7 @@ fn text(s: &str) -> CString {
 const VERTICAL: c_int = 1;
 const HORIZONTAL: c_int = 0;
 const SHADOW_IN: c_int = 1;
+const LARGE_TOOLBAR: c_int = 3;
 const MODAL: c_int = 1;
 const QUESTION: c_int = 2;
 const BUTTONS_NONE: c_int = 0;
@@ -102,39 +113,122 @@ const RESPONSE_CANCEL: c_int = -6;
 
 struct Gui {
     window: W,
+    current: W,
     list: W,
+    programs: W,
     channels: W,
     buttons: Vec<(Button, W)>,
     status: W,
     progress: W,
 }
 
-impl View for Gui {
-    fn set_versions(&self, rows: &[String], selected: Option<usize>) {
-        let g = gtk();
-        unsafe {
-            loop {
-                let row = (g.gtk_list_box_get_row_at_index)(self.list, 0);
-                if row.is_null() {
-                    break;
-                }
-                (g.gtk_widget_destroy)(row);
+fn escape(s: &str) -> String {
+    let g = gtk();
+    unsafe {
+        let escaped = (g.g_markup_escape_text)(text(s).as_ptr(), -1);
+        let out = std::ffi::CStr::from_ptr(escaped).to_string_lossy().into_owned();
+        (g.g_free)(escaped.cast());
+        out
+    }
+}
+
+fn markup_label(markup: &str) -> W {
+    let g = gtk();
+    unsafe {
+        let label = (g.gtk_label_new)(std::ptr::null());
+        (g.gtk_label_set_markup)(label, text(markup).as_ptr());
+        (g.gtk_label_set_xalign)(label, 0.0);
+        label
+    }
+}
+
+/// The icon of a program at 24 pixels, or a generic one.
+fn icon(path: Option<&std::path::Path>) -> W {
+    let g = gtk();
+    unsafe {
+        if let Some(path) = path.and_then(|p| p.to_str()) {
+            let mut error = std::ptr::null_mut();
+            let pixbuf = (g.gdk_pixbuf_new_from_file_at_scale)(text(path).as_ptr(), 24, 24, 1, &mut error);
+            if !pixbuf.is_null() {
+                let image = (g.gtk_image_new_from_pixbuf)(pixbuf);
+                (g.g_object_unref)(pixbuf);
+                return image;
             }
-            for row in rows {
-                let label = (g.gtk_label_new)(text(row).as_ptr());
-                (g.gtk_label_set_xalign)(label, 0.0);
-                (g.gtk_widget_set_margin_start)(label, 6);
-                (g.gtk_widget_set_margin_end)(label, 6);
-                (g.gtk_widget_set_margin_top)(label, 4);
-                (g.gtk_widget_set_margin_bottom)(label, 4);
-                (g.gtk_list_box_insert)(self.list, label, -1);
-            }
-            (g.gtk_widget_show_all)(self.list);
-            if let Some(i) = selected {
-                let row = (g.gtk_list_box_get_row_at_index)(self.list, i as c_int);
-                (g.gtk_list_box_select_row)(self.list, row);
-            }
+            (g.g_error_free)(error);
         }
+        (g.gtk_image_new_from_icon_name)(text("application-x-executable").as_ptr(), LARGE_TOOLBAR)
+    }
+}
+
+/// Puts the widgets `rows` into the list box `list`.
+fn fill(list: W, rows: Vec<W>, selected: Option<usize>) {
+    let g = gtk();
+    unsafe {
+        loop {
+            let row = (g.gtk_list_box_get_row_at_index)(list, 0);
+            if row.is_null() {
+                break;
+            }
+            (g.gtk_widget_destroy)(row);
+        }
+        for row in rows {
+            (g.gtk_widget_set_margin_start)(row, 6);
+            (g.gtk_widget_set_margin_end)(row, 6);
+            (g.gtk_widget_set_margin_top)(row, 4);
+            (g.gtk_widget_set_margin_bottom)(row, 4);
+            (g.gtk_list_box_insert)(list, row, -1);
+        }
+        (g.gtk_widget_show_all)(list);
+        if let Some(i) = selected {
+            let row = (g.gtk_list_box_get_row_at_index)(list, i as c_int);
+            (g.gtk_list_box_select_row)(list, row);
+        }
+    }
+}
+
+fn selected(list: W) -> Option<usize> {
+    let g = gtk();
+    let row = unsafe { (g.gtk_list_box_get_selected_row)(list) };
+    if row.is_null() {
+        return None;
+    }
+    usize::try_from(unsafe { (g.gtk_list_box_row_get_index)(row) }).ok()
+}
+
+impl View for Gui {
+    fn set_current(&self, current: &str) {
+        let markup = format!("<big><b>{}</b></big>", escape(current));
+        unsafe { (gtk().gtk_label_set_markup)(self.current, text(&markup).as_ptr()) };
+    }
+
+    fn set_versions(&self, rows: &[String], current: Option<usize>, selected: Option<usize>) {
+        let rows = (rows.iter().enumerate())
+            .map(|(i, name)| {
+                let name = escape(name);
+                markup_label(&match Some(i) == current {
+                    true => format!("<span foreground=\"#e5a50a\">★</span> <b>{name}</b>"),
+                    false => format!("<span fgalpha=\"1\">★</span> {name}"),
+                })
+            })
+            .collect();
+        fill(self.list, rows, selected);
+    }
+
+    fn set_programs(&self, programs: &[crate::menu::Entry]) {
+        let g = gtk();
+        let rows = (programs.iter())
+            .map(|p| unsafe {
+                let row = (g.gtk_box_new)(HORIZONTAL, 8);
+                (g.gtk_box_pack_start)(row, icon(p.icon.as_deref()), 0, 0, 0);
+                (g.gtk_box_pack_start)(row, markup_label(&escape(&p.name)), 1, 1, 0);
+                row
+            })
+            .collect();
+        fill(self.programs, rows, None);
+    }
+
+    fn selected_program(&self) -> Option<usize> {
+        selected(self.programs)
     }
 
     fn set_channels(&self, rows: &[String], selected: Option<usize>) {
@@ -149,12 +243,7 @@ impl View for Gui {
     }
 
     fn selected_version(&self) -> Option<usize> {
-        let g = gtk();
-        let row = unsafe { (g.gtk_list_box_get_selected_row)(self.list) };
-        if row.is_null() {
-            return None;
-        }
-        usize::try_from(unsafe { (g.gtk_list_box_row_get_index)(row) }).ok()
+        selected(self.list)
     }
 
     fn selected_channel(&self) -> Option<usize> {
@@ -210,6 +299,10 @@ unsafe extern "C" fn quit() {
 
 unsafe extern "C" fn changed() {
     with_app(App::selection_changed);
+}
+
+unsafe extern "C" fn activated() {
+    with_app(|app| app.clicked(Button::Start));
 }
 
 unsafe extern "C" fn clicked(_widget: W, data: *mut c_void) {
@@ -281,7 +374,7 @@ unsafe fn build(g: &Gtk) -> Gui {
         let window = (g.gtk_window_new)(0);
         (g.gtk_window_set_title)(window, text(TITLE).as_ptr());
         (g.gtk_window_set_icon_name)(window, text("system-software-install").as_ptr());
-        (g.gtk_window_set_default_size)(window, 560, 460);
+        (g.gtk_window_set_default_size)(window, 640, 480);
         (g.gtk_container_set_border_width)(window, 12);
         connect(window, "destroy", quit, 0);
 
@@ -292,13 +385,28 @@ unsafe fn build(g: &Gtk) -> Gui {
             (g.gtk_label_set_xalign)(label, 0.0);
             label
         };
-        (g.gtk_box_pack_start)(column, label("Installed versions"), 0, 0, 0);
-        let scrolled = (g.gtk_scrolled_window_new)(std::ptr::null_mut(), std::ptr::null_mut());
-        (g.gtk_scrolled_window_set_shadow_type)(scrolled, SHADOW_IN);
-        let list = (g.gtk_list_box_new)();
-        (g.gtk_container_add)(scrolled, list);
-        (g.gtk_box_pack_start)(column, scrolled, 1, 1, 0);
-        connect(list, "row-selected", changed, 0);
+        let current = label("");
+        (g.gtk_box_pack_start)(column, current, 0, 0, 0);
+        let lists = (g.gtk_box_new)(HORIZONTAL, 12);
+        (g.gtk_box_pack_start)(column, lists, 1, 1, 0);
+        let scrolled_list = |title: &str| {
+            let side = (g.gtk_box_new)(VERTICAL, 8);
+            (g.gtk_box_pack_start)(side, label(title), 0, 0, 0);
+            let scrolled = (g.gtk_scrolled_window_new)(std::ptr::null_mut(), std::ptr::null_mut());
+            (g.gtk_scrolled_window_set_shadow_type)(scrolled, SHADOW_IN);
+            let list = (g.gtk_list_box_new)();
+            (g.gtk_container_add)(scrolled, list);
+            (g.gtk_box_pack_start)(side, scrolled, 1, 1, 0);
+            connect(list, "row-selected", changed, 0);
+            (side, list)
+        };
+        let (versions, list) = scrolled_list("Installed versions");
+        (g.gtk_box_pack_start)(lists, versions, 1, 1, 0);
+        let (programs_side, programs) = scrolled_list("Programs");
+        (g.gtk_widget_set_size_request)(programs_side, 180, -1);
+        (g.gtk_box_pack_start)(lists, programs_side, 0, 1, 0);
+        (g.gtk_list_box_set_activate_on_single_click)(programs, 0);
+        connect(programs, "row-activated", activated, 0);
 
         let mut buttons = Vec::new();
         let mut button = |i: usize| {
@@ -314,10 +422,11 @@ unsafe fn build(g: &Gtk) -> Gui {
             w
         };
         let row = (g.gtk_box_new)(HORIZONTAL, 6);
-        for i in 1..BUTTONS.len() {
+        for i in [1, 2] {
             (g.gtk_box_pack_start)(row, button(i), 0, 0, 0);
         }
-        (g.gtk_box_pack_start)(column, row, 0, 0, 0);
+        (g.gtk_box_pack_start)(versions, row, 0, 0, 0);
+        (g.gtk_box_pack_start)(programs_side, button(3), 0, 0, 0);
 
         (g.gtk_box_pack_start)(column, label("Channel"), 0, 0, 6);
         let row = (g.gtk_box_new)(HORIZONTAL, 6);
@@ -335,7 +444,9 @@ unsafe fn build(g: &Gtk) -> Gui {
         (g.gtk_box_pack_start)(column, status, 0, 0, 0);
         Gui {
             window,
+            current,
             list,
+            programs,
             channels,
             buttons,
             status,

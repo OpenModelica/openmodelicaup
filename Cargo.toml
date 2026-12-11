@@ -25,19 +25,27 @@ libc = "0.2"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = [
   "std",
+  "NSAttributedString",
   "NSGeometry",
   "NSIndexSet",
   "NSNotification",
   "NSObject",
+  "NSRange",
   "NSString",
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
   "std",
   "NSAlert",
   "NSApplication",
+  "NSAttributedString",
   "NSButton",
+  "NSCell",
+  "NSColor",
   "NSControl",
+  "NSFont",
   "NSGraphics",
+  "NSImage",
+  "NSImageCell",
   "NSMenu",
   "NSMenuItem",
   "NSPopUpButton",
@@ -53,6 +61,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
   "NSUserInterfaceItemIdentification",
   "NSView",
   "NSWindow",
+  "NSWorkspace",
+  "objc2-core-foundation",
 ] }
 
 # The `current` junction, the programs that run and the window of gui.
