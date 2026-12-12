@@ -196,12 +196,13 @@ pub fn find_build<'a>(
         .get(channel)
         .with_context(|| format!("there is no channel {channel}"))?;
     let platforms = crate::platforms();
-    let find = |cli: bool| {
-        let mut keys = platforms
+    let keys = |cli: bool| -> Vec<String> {
+        platforms
             .iter()
-            .map(|p| if cli { format!("{p}-cli") } else { p.clone() });
-        keys.find_map(|key| builds.get(&key))
+            .map(|p| if cli { format!("{p}-cli") } else { p.clone() })
+            .collect()
     };
+    let find = |cli: bool| keys(cli).iter().find_map(|key| builds.get(key));
     let missing = |build: &Build| elf::describe(&build.unmet(system), system);
     let found = |build: &'a Build, cli| Ok((join_url(index_url, &build.manifest), build, cli));
     if !cli && let Some(build) = find(false) {
@@ -232,10 +233,15 @@ pub fn find_build<'a>(
         }
         return found(build, true);
     }
+    let searched = if cli {
+        keys(true)
+    } else {
+        [keys(false), keys(true)].concat()
+    };
     let others: Vec<&str> = builds.keys().map(String::as_str).collect();
     bail!(
         "channel {channel} has no build for {}; it has {}",
-        platforms.join(" or "),
+        searched.join(" or "),
         others.join(", ")
     );
 }
@@ -936,7 +942,11 @@ mod tests {
             .err()
             .unwrap()
             .to_string();
-        assert!(error.contains("has no build for"), "{error}");
+        let wanted: Vec<String> = crate::platforms().iter().map(|p| format!("{p}-cli")).collect();
+        assert!(
+            error.contains(&format!("has no build for {};", wanted.join(" or "))),
+            "{error}"
+        );
     }
 
     #[test]
