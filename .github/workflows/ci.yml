@@ -21,15 +21,17 @@ jobs:
       - run: cargo test --locked
 
   # On Linux against glibc 2.17, older than any distribution that the builds
-  # of OpenModelica run on, and not static: gui loads GTK.
+  # of OpenModelica run on, and not static: gui loads GTK. zig links for
+  # FreeBSD 14 and later.
   build:
     name: build (${{ matrix.file }})
     needs: test
     strategy:
       matrix:
         include:
-          - {os: ubuntu-latest, target: x86_64-unknown-linux-gnu, file: openmodelicaup-x86_64-linux}
-          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, file: openmodelicaup-aarch64-linux}
+          - {os: ubuntu-latest, target: x86_64-unknown-linux-gnu, glibc: '.2.17', file: openmodelicaup-x86_64-linux}
+          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, glibc: '.2.17', file: openmodelicaup-aarch64-linux}
+          - {os: ubuntu-latest, target: x86_64-unknown-freebsd, file: openmodelicaup-x86_64-freebsd}
           - {os: windows-latest, target: x86_64-pc-windows-msvc, file: openmodelicaup-x86_64-windows.exe}
           - {os: macos-latest, target: universal, file: openmodelicaup-macos-universal}
     runs-on: ${{ matrix.os }}
@@ -40,7 +42,8 @@ jobs:
         run: |
           pip install --user --break-system-packages ziglang==0.16.0
           cargo install --locked cargo-zigbuild@0.23.3
-          cargo zigbuild --release --locked --target ${{ matrix.target }}.2.17
+          rustup target add ${{ matrix.target }}
+          cargo zigbuild --release --locked --target ${{ matrix.target }}${{ matrix.glibc }}
           cp target/${{ matrix.target }}/release/openmodelicaup ${{ matrix.file }}
       - if: runner.os == 'Windows'
         run: |

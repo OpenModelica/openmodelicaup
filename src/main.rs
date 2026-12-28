@@ -349,6 +349,7 @@ fn release_asset() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Some("openmodelicaup-x86_64-linux"),
         ("linux", "aarch64") => Some("openmodelicaup-aarch64-linux"),
+        ("freebsd", "x86_64") => Some("openmodelicaup-x86_64-freebsd"),
         ("macos", _) => Some("openmodelicaup-macos-universal"),
         ("windows", "x86_64") => Some("openmodelicaup-x86_64-windows.exe"),
         _ => None,

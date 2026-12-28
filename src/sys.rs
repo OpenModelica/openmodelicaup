@@ -177,7 +177,37 @@ pub fn in_use(dir: &Path) -> bool {
     })
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+#[cfg(target_os = "freebsd")]
+pub fn in_use(dir: &Path) -> bool {
+    use libc::{CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, KERN_PROC_PROC, kinfo_proc};
+    use std::os::unix::ffi::OsStrExt;
+
+    fn sysctl<T>(name: &[libc::c_int], out: &mut Vec<T>) -> io::Result<()> {
+        let mut size = out.capacity() * size_of::<T>();
+        let (len, buffer) = (name.len() as libc::c_uint, out.as_mut_ptr().cast());
+        if unsafe { libc::sysctl(name.as_ptr(), len, buffer, &mut size, std::ptr::null(), 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        unsafe { out.set_len(size / size_of::<T>()) };
+        Ok(())
+    }
+
+    let Ok(dir) = fs::canonicalize(dir) else { return false };
+    let mut processes: Vec<kinfo_proc> = Vec::with_capacity(1024);
+    while let Err(e) = sysctl(&[CTL_KERN, KERN_PROC, KERN_PROC_PROC], &mut processes) {
+        if e.raw_os_error() != Some(libc::ENOMEM) {
+            return false;
+        }
+        processes.reserve(2 * processes.capacity());
+    }
+    processes.iter().any(|p| {
+        let mut path: Vec<u8> = Vec::with_capacity(libc::PATH_MAX as usize);
+        sysctl(&[CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, p.ki_pid], &mut path).is_ok()
+            && Path::new(std::ffi::OsStr::from_bytes(path.strip_suffix(&[0]).unwrap_or(&path))).starts_with(&dir)
+    })
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "freebsd")))]
 pub fn in_use(_dir: &Path) -> bool {
     false
 }
