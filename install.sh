@@ -12,6 +12,7 @@ url=${OPENMODELICAUP_DOWNLOAD:-https://github.com/OpenModelica/openmodelicaup/re
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) name=openmodelicaup-x86_64-linux ;;
   Linux-aarch64 | Linux-arm64) name=openmodelicaup-aarch64-linux ;;
+  FreeBSD-amd64) name=openmodelicaup-x86_64-freebsd ;;
   Darwin-*) name=openmodelicaup-macos-universal ;;
   *) echo "openmodelicaup: there is no build for $(uname -s) $(uname -m)" >&2; exit 1 ;;
 esac
@@ -19,8 +20,10 @@ esac
 download() {
   if command -v curl >/dev/null 2>&1; then
     curl -fsSL -o "$2" "$1"
-  else
+  elif command -v wget >/dev/null 2>&1; then
     wget -q -O "$2" "$1"
+  else
+    fetch -q -o "$2" "$1"
   fi
 }
 

@@ -1,7 +1,8 @@
 # openmodelicaup
 
 Keeps OpenModelica installs in sync with the nightly builds on
-<https://build.openmodelica.org/omc/builds/>, on Windows, Linux and macOS.
+<https://build.openmodelica.org/omc/builds/>, on Windows, Linux, macOS and
+FreeBSD.
 
 ## Installing
 
@@ -11,6 +12,14 @@ launchers of OpenModelica, or update it there:
 ```sh
 curl -fsSL https://github.com/OpenModelica/openmodelicaup/releases/latest/download/install.sh | sh
 ```
+
+On FreeBSD, whose base system has no curl:
+
+```sh
+fetch -o - https://github.com/OpenModelica/openmodelicaup/releases/latest/download/install.sh | sh
+```
+
+On Windows:
 
 ```powershell
 irm https://github.com/OpenModelica/openmodelicaup/releases/latest/download/install.ps1 | iex
@@ -86,10 +95,10 @@ installed build; a yellow warning marks a channel with only older builds
 installed.
 
 The window uses the controls of the system: Win32 on Windows, AppKit on macOS
-and GTK 3 on Linux. openmodelicaup loads GTK only when the window opens, so
+and GTK 3 on Linux and FreeBSD. openmodelicaup loads GTK only when the window opens, so
 the commands also run where GTK is not installed. Without `WAYLAND_DISPLAY`,
 the window uses the X server of `DISPLAY`, as Qt programs do. `self install` adds the
-window to the menu of the desktop on Linux
+window to the menu of the desktop on Linux and FreeBSD
 (`~/.local/share/applications/openmodelicaup.desktop`) and to the Start menu on
 Windows.
 
@@ -98,7 +107,7 @@ Windows.
 The menu entries of the current version go into the menu of the desktop,
 and change with the current version:
 
-- Linux: the desktop entries in `share/applications` of the version, as
+- Linux and FreeBSD: the desktop entries in `share/applications` of the version, as
   `openmodelicaup-<name>.desktop` in `~/.local/share/applications`
   (`$XDG_DATA_HOME`), with the paths of the version.
 - Windows: the same entries, as shortcuts in the Start menu folder
@@ -271,6 +280,12 @@ and cargo-zigbuild 0.23.3:
 
 ```sh
 cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.17
+```
+
+From Linux, for FreeBSD 14 and later with the same tools:
+
+```sh
+cargo zigbuild --release --target x86_64-unknown-freebsd
 ```
 
 From Linux, for macOS (as the OpenModelica CI does, with zig 0.16 and
