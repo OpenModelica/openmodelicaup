@@ -17,6 +17,9 @@ use crate::elf::{self, Versions};
 pub const FORMAT: u32 = 1;
 /// The format of the channel index.
 pub const INDEX_FORMAT: u32 = 2;
+/// The file at the root of a zip that lists, one path per line, the symbolic
+/// links of the zip that stand for hard links. It is not installed.
+pub const HARDLINKS: &str = ".hardlinks";
 
 #[derive(Serialize, Deserialize)]
 pub struct Manifest {
@@ -53,6 +56,18 @@ pub struct Entry {
 pub struct Link {
     pub path: String,
     pub target: String,
+    /// The link stands for a tree of hard links to the files of its target.
+    /// Only the zip says so (HARDLINKS); any other link stays symbolic.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hardlink: bool,
+}
+
+/// What a link with `hardlink` stands for, with paths from the root of the tree.
+pub struct Copies<'a> {
+    /// The file to link to, and the path of the hard link.
+    pub files: Vec<(&'a Entry, String)>,
+    /// The symbolic links below the target: their new paths, and their targets.
+    pub links: Vec<(String, &'a str)>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug)]
@@ -189,7 +204,39 @@ impl Manifest {
         for l in &self.links {
             check_link(&l.path, &l.target)?;
         }
+        for l in self.links.iter().filter(|l| l.hardlink) {
+            self.copies(l)?;
+        }
         Ok(())
+    }
+
+    /// The hard links that `link` stands for. The symbolic links below its
+    /// target stay symbolic, so they must not leave the target.
+    pub fn copies(&self, link: &Link) -> Result<Copies<'_>> {
+        let target = resolve(&link.path, &link.target);
+        // The path below the target; empty for the target itself.
+        let below = |path: &'_ str| -> Option<usize> {
+            let rest = path.strip_prefix(target.as_str())?;
+            (rest.is_empty() || rest.starts_with('/')).then_some(target.len())
+        };
+        let files: Vec<(&Entry, String)> = (self.files.iter())
+            .filter_map(|e| Some((e, format!("{}{}", link.path, &e.path[below(&e.path)?..]))))
+            .collect();
+        if files.is_empty() {
+            bail!("the hard link {} has no files at {target:?}", link.path);
+        }
+        let mut links = Vec::new();
+        for l in &self.links {
+            let Some(at) = below(&l.path) else { continue };
+            if l.hardlink {
+                bail!("the hard link {} is below the target of {}", l.path, link.path);
+            }
+            let rest = &l.path[at..];
+            check_link(rest.trim_start_matches('/'), &l.target)
+                .with_context(|| format!("cannot hard-link {target} as {}", link.path))?;
+            links.push((format!("{}{rest}", link.path), l.target.as_str()));
+        }
+        Ok(Copies { files, links })
     }
 
     /// The manifest of the zip at `path`, which will be served at `zip_url`.
@@ -198,7 +245,8 @@ impl Manifest {
         let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
         let zip_size = file.metadata()?.len();
         let mut archive = zip::ZipArchive::new(BufReader::new(file))?;
-        let (mut files, mut links, mut requires) = (Vec::new(), Vec::new(), BTreeMap::new());
+        let (mut files, mut links, mut requires) = (Vec::new(), Vec::<Link>::new(), BTreeMap::new());
+        let mut hardlinks = String::new();
         for i in 0..archive.len() {
             let mut f = archive.by_index(i)?;
             let path = f.name().to_owned();
@@ -208,7 +256,16 @@ impl Manifest {
             if f.is_symlink() {
                 let mut target = String::new();
                 f.read_to_string(&mut target)?;
-                links.push(Link { path, target });
+                links.push(Link {
+                    path,
+                    target,
+                    hardlink: false,
+                });
+                continue;
+            }
+            if path == HARDLINKS {
+                f.read_to_string(&mut hardlinks)
+                    .with_context(|| format!("cannot read {HARDLINKS}"))?;
                 continue;
             }
             let method = match f.compression() {
@@ -236,6 +293,12 @@ impl Manifest {
                 exec,
             });
         }
+        for path in hardlinks.lines().filter(|l| !l.is_empty()) {
+            let Some(link) = links.iter_mut().find(|l| l.path == path) else {
+                bail!("{HARDLINKS} lists {path}, which is not a symbolic link in the zip");
+            };
+            link.hardlink = true;
+        }
         let created = created();
         let m = Manifest {
             format: FORMAT,
@@ -260,6 +323,22 @@ fn check_path(path: &str) -> Result<()> {
         bail!("unsafe path {path:?} in manifest");
     }
     Ok(())
+}
+
+/// The path from the root of the tree that `target` of the link at `path` names.
+fn resolve(path: &str, target: &str) -> String {
+    let mut parts: Vec<&str> = path.split('/').collect();
+    parts.pop();
+    for c in target.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(c),
+        }
+    }
+    parts.join("/")
 }
 
 /// A link may point anywhere inside the tree, but not out of it.
@@ -394,6 +473,32 @@ mod tests {
         assert_eq!(m.files[1].method, Method::Deflate);
         assert!(!m.files[0].exec);
         assert_eq!(m.links[0].target, "a");
+    }
+
+    #[test]
+    fn hard_links() {
+        let hard = |path: &str, target: &str| format!(r#"{{"path":"{path}","target":"{target}","hardlink":true}}"#);
+        let files = [file("A/F/V/1/x", 0, 1), file("A/F2/y", 1, 1)].join(",");
+        let current = link("A/F/V/Current", "1");
+        let m = manifest(&files, &[current.clone(), hard("B/F", "../A/F")].join(",")).unwrap();
+        assert!(!m.links[0].hardlink);
+        let c = m.copies(&m.links[1]).unwrap();
+        let paths: Vec<_> = (c.files.iter()).map(|(e, p)| (e.path.as_str(), p.as_str())).collect();
+        assert_eq!(paths, [("A/F/V/1/x", "B/F/V/1/x")]);
+        assert_eq!(c.links, [("B/F/V/Current".to_owned(), "1")]);
+        let m = manifest(&files, &hard("B/y", "../A/F2/y")).unwrap();
+        assert_eq!(m.copies(&m.links[0]).unwrap().files[0].1, "B/y");
+
+        for links in [
+            // Nothing there, only through a symbolic link, or itself below its target.
+            hard("B/F", "../A/G"),
+            [current, hard("B/F", "../A/F/V/Current")].join(","),
+            hard("A/G", "../A"),
+            // A symbolic link out of the target means another file elsewhere.
+            [link("A/F/up", "../F2/y"), hard("B/F", "../A/F")].join(","),
+        ] {
+            assert!(manifest(&files, &links).is_err(), "{links}");
+        }
     }
 
     #[test]

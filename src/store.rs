@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 use crate::elf;
 use crate::fetch::{self, Job};
-use crate::manifest::{Build, Index, Manifest, join_url};
+use crate::manifest::{Build, Copies, Index, Manifest, join_url};
 use crate::menu;
 use crate::report::Report;
 use crate::sys;
@@ -176,6 +176,67 @@ fn link_one(candidates: &[(PathBuf, u64)], size: u64, dest: &Path) -> bool {
         fs::metadata(src).is_ok_and(|md| md.len() == size && mtime(&md) == *installed)
             && (fs::hard_link(src, dest).is_ok() || fs::copy(src, dest).is_ok())
     })
+}
+
+/// Makes the hard links (or else copies) and the symbolic links of `copies` in
+/// the tree `dir`, which has the files.
+fn copy_tree(dir: &Path, copies: &Copies) -> Result<()> {
+    let paths = copies
+        .files
+        .iter()
+        .map(|(_, p)| p)
+        .chain(copies.links.iter().map(|(p, _)| p));
+    let parents: BTreeSet<PathBuf> = paths
+        .filter_map(|p| Some(tree_path(dir, p).parent()?.to_owned()))
+        .collect();
+    for parent in parents {
+        fs::create_dir_all(&parent).with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    copies.files.par_iter().try_for_each(|(entry, path)| {
+        let (src, dest) = (tree_path(dir, &entry.path), tree_path(dir, path));
+        fs::hard_link(&src, &dest)
+            .or_else(|_| fs::copy(&src, &dest).map(drop))
+            .with_context(|| format!("cannot link {}", dest.display()))
+    })?;
+    for (path, target) in &copies.links {
+        let dest = tree_path(dir, path);
+        sys::symlink(target, &dest).with_context(|| format!("cannot create {}", dest.display()))?;
+    }
+    Ok(())
+}
+
+/// The programs of the tree `home` that get a launcher, by name: those in
+/// bin/, else those in its macOS app bundles, from the bundle of the same name
+/// if that has the program.
+fn programs(home: &Path) -> BTreeMap<String, PathBuf> {
+    let list = |dir: &Path| -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = (fs::read_dir(dir).into_iter().flatten().flatten())
+            .map(|e| e.path())
+            .collect();
+        paths.sort();
+        paths
+    };
+    let mut out = BTreeMap::new();
+    for path in list(&home.join("bin")) {
+        if let Some(program) = sys::program(&path) {
+            out.insert(program, path);
+        }
+    }
+    let bundles = list(home)
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "app"));
+    let (mut own, mut others) = (Vec::new(), Vec::new());
+    for bundle in bundles {
+        for path in list(&bundle.join("Contents").join("MacOS")) {
+            let Some(program) = sys::program(&path) else { continue };
+            let same = bundle.file_stem().is_some_and(|s| s == program.as_str());
+            if same { &mut own } else { &mut others }.push((program, path));
+        }
+    }
+    for (program, path) in own.into_iter().chain(others) {
+        out.entry(program).or_insert(path);
+    }
+    out
 }
 
 /// The build of `channel` for this machine, and the URL of its manifest.
@@ -582,7 +643,11 @@ impl<'r> Store<'r> {
         ));
         fetch::fetch(agent, zip, manifest.zip_size, &jobs, self.report)?;
         for (link, dest) in manifest.links.iter().zip(&links) {
-            sys::symlink(&link.target, dest).with_context(|| format!("cannot create {}", dest.display()))?;
+            if link.hardlink {
+                copy_tree(&dir, &manifest.copies(link)?)?;
+            } else {
+                sys::symlink(&link.target, dest).with_context(|| format!("cannot create {}", dest.display()))?;
+            }
         }
         (manifest.files.par_iter().zip(&dests))
             .map(|(e, dest)| {
@@ -705,7 +770,7 @@ impl<'r> Store<'r> {
         }
     }
 
-    /// Writes a launcher in bin/ for each program in the bin/ of the versions:
+    /// Writes a launcher in bin/ for each program of the versions:
     /// <program>-<channel> runs the newest version of the channel that has the
     /// program, <program> the current version. Deletes the launchers that
     /// nothing needs any more; leaves the other files. Also puts the menu
@@ -717,13 +782,7 @@ impl<'r> Store<'r> {
         let mut wanted = BTreeMap::new();
         for (name, state) in self.installed()? {
             let home = self.versions.join(&name);
-            let Ok(entries) = fs::read_dir(home.join("bin")) else {
-                continue;
-            };
-            for path in entries.flatten().map(|e| e.path()) {
-                let Some(program) = sys::program(&path) else {
-                    continue;
-                };
+            for (program, path) in programs(&home) {
                 let mut names = vec![format!("{program}-{}", state.channel)];
                 if current.as_ref() == Some(&name) {
                     names.push(program);
@@ -1241,6 +1300,99 @@ mod tests {
 
         store.remove("1.27-v1.27.2").unwrap();
         assert_eq!(launchers(root.path()), ["mine", "omc", "omc-latest"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installs_bundles() {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let script = &stand_in()[..];
+        let items = [
+            Item::File("OMEdit.app/Contents/MacOS/OMEdit", script, true),
+            Item::File("OMEdit.app/Contents/MacOS/OMShell", script, true),
+            Item::File("OMEdit.app/Contents/MacOS/omc", script, true),
+            Item::File("OMEdit.app/Contents/MacOS/ls/server", script, true),
+            Item::File(
+                "OMEdit.app/Contents/Frameworks/Q.framework/Versions/A/Q",
+                b"macho",
+                true,
+            ),
+            Item::Link("OMEdit.app/Contents/Frameworks/Q.framework/Versions/Current", "A"),
+            Item::Link("OMEdit.app/Contents/Frameworks/Q.framework/Q", "Versions/Current/Q"),
+            Item::Link(
+                "OMShell.app/Contents/Frameworks",
+                "../../OMEdit.app/Contents/Frameworks",
+            ),
+            Item::Link(
+                "OMShell.app/Contents/MacOS/OMShell",
+                "../../../OMEdit.app/Contents/MacOS/OMShell",
+            ),
+            // Not in the list, so it stays symbolic.
+            Item::Link("OMShell.app/Contents/Other", "../../OMEdit.app/Contents/Frameworks"),
+            Item::File(
+                ".hardlinks",
+                b"OMShell.app/Contents/Frameworks\nOMShell.app/Contents/MacOS/OMShell\n",
+                false,
+            ),
+        ];
+        let served = Files::default();
+        publish(&served, "latest", &items, "v1", "1000");
+        let index = format!("{}/channels.json", serve(served.clone()));
+        let store = Store::open(root.path(), &Stderr).unwrap();
+        let u = store.update(&index, None, Kind::Usual, 2, false).unwrap();
+        assert_eq!((u.linked, u.fetched), (0, 5));
+
+        let check = |name: &str| {
+            let home = root.path().join("versions").join(name);
+            let (edit, shell) = (home.join("OMEdit.app/Contents"), home.join("OMShell.app/Contents"));
+            let q = "Frameworks/Q.framework";
+            for file in [&format!("{q}/Versions/A/Q"), "MacOS/OMShell"] {
+                let (a, b) = (edit.join(file), shell.join(file));
+                assert!(b.symlink_metadata().unwrap().is_file(), "{file}");
+                assert_eq!(a.metadata().unwrap().ino(), b.metadata().unwrap().ino(), "{file}");
+            }
+            assert!(shell.join("Frameworks").symlink_metadata().unwrap().is_dir());
+            for app in [&edit, &shell] {
+                let link = |p: &str| fs::read_link(app.join(q).join(p)).unwrap();
+                assert_eq!(link("Versions/Current"), Path::new("A"));
+                assert_eq!(link("Q"), Path::new("Versions/Current/Q"));
+            }
+            assert!(fs::read_link(shell.join("Other")).is_ok());
+            assert!(!home.join(".hardlinks").exists());
+        };
+        check("latest-v1");
+        let expected = [
+            "OMEdit",
+            "OMEdit-latest",
+            "OMShell",
+            "OMShell-latest",
+            "omc",
+            "omc-latest",
+        ];
+        assert_eq!(launchers(root.path()), expected);
+        let contents = |app: &str, v: &str| {
+            let home = root.path().join("versions").join(format!("latest-{v}"));
+            home.join(app).join("Contents").to_str().unwrap().to_owned()
+        };
+        assert_eq!(run(root.path(), "omc"), contents("OMEdit.app", "v1"));
+        assert_eq!(run(root.path(), "OMShell"), contents("OMShell.app", "v1"));
+
+        publish(&served, "latest", &items, "v2", "2000");
+        let u = store.update(&index, None, Kind::Usual, 1, false).unwrap();
+        assert_eq!((u.linked, u.fetched), (5, 0));
+        check("latest-v2");
+        assert_eq!(run(root.path(), "omc-latest"), contents("OMEdit.app", "v2"));
+    }
+
+    #[test]
+    fn rejects_a_hard_link_that_is_no_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("a.zip");
+        let items = [Item::File("a", b"a", false), Item::File(".hardlinks", b"a\n", false)];
+        write_zip(&zip, &items);
+        let error = Manifest::of_zip(&zip, "a.zip", Some("v1")).err().unwrap();
+        assert!(error.to_string().contains("not a symbolic link"), "{error}");
     }
 
     #[test]
