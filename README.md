@@ -63,7 +63,8 @@ tag (`git describe`), so v2.0.0-dev-99-g2696ee5c4a comes before
 v2.0.0-dev-115-g75134f7cf8 and v1.27.0-dev.beta.3 before v1.27.0. Only
 builds of the same version go by the `created` time of their manifest.
 
-`bin` below the root has a launcher for each program of the versions:
+`bin` below the root has a launcher for each program of the versions, those
+in `bin` of a version or in its app bundles (macOS):
 `omc-1.27` runs the newest version of channel 1.27 that has `omc`, and `omc`
 the current version. Add `bin` to `PATH`: until it is there, `update` and
 `default` print the commands for it. A launcher starts the program by
@@ -171,6 +172,21 @@ A new build writes only the files that changed:
 manifest of a zip. The zip must use only the stored and deflate methods;
 `zip -r -9 -y` keeps symbolic links, which must stay inside the tree.
 
+A zip cannot store hard links. Where a directory or file should be one, as
+for the parts that the macOS app bundles share, put a symbolic link in the zip
+and its path in the file `.hardlinks` at the root of the zip, one per line:
+
+```
+OMShell.app/Contents/Frameworks
+OMShell.app/Contents/PlugIns
+```
+
+A client then makes the directory, with a hard link to each file below the
+target. Symbolic links that are not in `.hardlinks` always stay symbolic links,
+also those below the target (`QtCore.framework/Versions/Current`), which must
+not lead out of it. `manifest` fails for a path that is not a symbolic link in
+the zip. `.hardlinks` itself is not installed.
+
 A client may read the manifest of one build and the zip of the next, so the
 zip of each version has a name of its own. Publish each build in this order:
 
@@ -260,6 +276,9 @@ and `libstdc++.so.6` of the computer define. It takes the build without the
 GUI clients when only that one runs, and refuses a build that does not run;
 `update --force` installs it anyway, and `channels` marks it, in red on a
 terminal. A manifest without `requires` is not checked.
+
+A link with `"hardlink": true` was in `.hardlinks` of the zip (see above). A
+client that does not know the field makes the symbolic link.
 
 `offset` and `length` are the compressed data of the file in the zip; `zip`
 is relative to the manifest. A client refuses a format it does not know, so a

@@ -75,7 +75,9 @@ commands:
   manifest ZIP [--zip-url URL] [--build-version VERSION] [-o FILE]
       Write the manifest of ZIP to FILE (default ZIP.manifest.json). URL is
       where the zip is served, relative to the manifest (default: its name).
-      VERSION names the install directory (default: the time).
+      VERSION names the install directory (default: the time). The file
+      .hardlinks in the zip lists the symbolic links that get installed as
+      hard links, one path per line.
 
 options:
   --root DIR   default: $OPENMODELICAUP_HOME, else root in the settings file,
