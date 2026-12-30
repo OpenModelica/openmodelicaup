@@ -161,10 +161,59 @@ pub fn in_use(dir: &Path) -> bool {
         .any(|p| fs::read_link(p.path().join("exe")).is_ok_and(|exe| exe.starts_with(&dir)))
 }
 
+/// The path that process `pid` was started with, as it was given.
+#[cfg(target_os = "macos")]
+fn started_as(pid: libc::pid_t) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    // The number of arguments, the path and a NUL, then the arguments and the
+    // environment. A buffer that is too small gets the end of that.
+    let mut max: libc::c_int = 0;
+    let mut size = size_of_val(&max);
+    let (argmax, buffer) = (&mut [libc::CTL_KERN, libc::KERN_ARGMAX], (&raw mut max).cast());
+    if unsafe { libc::sysctl(argmax.as_mut_ptr(), 2, buffer, &mut size, std::ptr::null_mut(), 0) } != 0 {
+        return None;
+    }
+    let mut args = vec![0u8; usize::try_from(max).ok()?];
+    let mut size = args.len();
+    let (len, buffer) = (name.len() as libc::c_uint, args.as_mut_ptr().cast());
+    if unsafe { libc::sysctl(name.as_mut_ptr(), len, buffer, &mut size, std::ptr::null_mut(), 0) } != 0 {
+        return None;
+    }
+    let path = args.get(size_of::<libc::c_int>()..size)?;
+    let path = &path[..path.iter().position(|&b| b == 0)?];
+    Some(std::ffi::OsString::from_vec(path.to_vec()).into())
+}
+
+/// The versions share unchanged programs as hard links, and macOS names the
+/// program of a process by any of its links: the last one that was looked up.
+/// So the path that the process was started with decides, if it is below the
+/// directory of the versions. Otherwise, e.g. through the link `current`, each
+/// version that shares the program counts.
 #[cfg(target_os = "macos")]
 pub fn in_use(dir: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
-    let Ok(dir) = fs::canonicalize(dir) else { return false };
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+
+    let given = dir;
+    let Ok(dir) = fs::canonicalize(given) else { return false };
+    let (Some(versions), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return false;
+    };
+    let version = |path: &Path| {
+        let below = (path.strip_prefix(versions).ok()).or_else(|| path.strip_prefix(given.parent()?).ok())?;
+        let mut parts = below.components();
+        let Component::Normal(first) = parts.next()? else {
+            return None;
+        };
+        (parts.all(|c| matches!(c, Component::Normal(_))) && !versions.join(first).is_symlink())
+            .then(|| first.to_owned())
+    };
+    let same_file = |a: &Path, b: &Path| match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    };
     let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
     let mut pids = vec![0 as libc::pid_t; count.max(0) as usize + 64];
     let size = (pids.len() * size_of::<libc::pid_t>()) as libc::c_int;
@@ -173,7 +222,18 @@ pub fn in_use(dir: &Path) -> bool {
     pids.into_iter().any(|pid| {
         let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
         let len = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
-        len > 0 && Path::new(std::ffi::OsStr::from_bytes(&path[..len as usize])).starts_with(&dir)
+        if len <= 0 {
+            return false;
+        }
+        let path = Path::new(std::ffi::OsStr::from_bytes(&path[..len as usize]));
+        let Ok(below) = path.strip_prefix(versions) else {
+            return false;
+        };
+        if let Some(version) = started_as(pid).and_then(|p| version(&p)) {
+            return version == name;
+        }
+        let mut parts = below.components();
+        parts.next().is_some_and(|v| v.as_os_str() == name) || same_file(path, &dir.join(parts.as_path()))
     })
 }
 
@@ -349,6 +409,48 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         assert!(super::in_use(exe.parent().unwrap()));
         assert!(!super::in_use(tempfile::tempdir().unwrap().path()));
+    }
+
+    /// Versions share unchanged programs as hard links.
+    #[cfg(unix)]
+    #[test]
+    fn finds_the_version_of_a_shared_program() {
+        use std::fs;
+        use std::process::{Child, Command};
+        struct Running(Child);
+        impl Drop for Running {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let start = |path: &std::path::Path| Running(Command::new(path).arg("60").spawn().unwrap());
+
+        let root = tempfile::tempdir().unwrap();
+        let [v1, v2, v3] = ["v1", "v2", "v3"].map(|v| root.path().join(v));
+        for v in [&v1, &v2, &v3] {
+            fs::create_dir(v).unwrap();
+        }
+        fs::copy("/bin/sleep", v1.join("p")).unwrap();
+        fs::hard_link(v1.join("p"), v2.join("p")).unwrap();
+        fs::copy("/bin/sleep", v3.join("p")).unwrap();
+
+        let running = start(&v1.join("p"));
+        // macOS then names the program of the process by this path.
+        fs::File::open(v2.join("p")).unwrap();
+        assert!(super::in_use(&v1));
+        assert!(!super::in_use(&v2));
+        drop(running);
+        assert!(!super::in_use(&v1));
+
+        // Through a link that points elsewhere by now.
+        let current = root.path().join("current");
+        super::replace_link(&current, &v1).unwrap();
+        let _running = start(&current.join("p"));
+        super::replace_link(&current, &v3).unwrap();
+        fs::File::open(v2.join("p")).unwrap();
+        assert!(super::in_use(&v1));
+        assert!(!super::in_use(&v3));
     }
 
     #[test]
